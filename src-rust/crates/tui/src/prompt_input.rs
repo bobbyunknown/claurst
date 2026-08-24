@@ -1083,26 +1083,65 @@ pub fn compute_typeahead(
 
 /// Compute typeahead suggestions for slash commands only (e.g., `/help`).
 pub(crate) fn compute_slash_suggestions(input: &str, slash_commands: &[(&str, &str)]) -> Vec<TypeaheadSuggestion> {
-    let mut suggestions = Vec::new();
+    let mut scored_suggestions = Vec::new();
 
     if let Some(cmd_prefix) = input.strip_prefix('/') {
         let prefix_lower = cmd_prefix.to_lowercase();
-        for (name, desc) in slash_commands {
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for (idx, (name, desc)) in slash_commands.iter().enumerate() {
             let name_lower = name.to_lowercase();
-            let matches = name_lower.starts_with(&prefix_lower)
-                || name_lower.split(':').any(|part| part.starts_with(&prefix_lower))
-                || name_lower.contains(&prefix_lower);
-            if matches {
-                suggestions.push(TypeaheadSuggestion {
-                    text: format!("/{}", name),
-                    description: desc.to_string(),
-                    source: TypeaheadSource::SlashCommand,
-                });
+            let short_name = name.split(':').next_back().unwrap_or(name);
+            let short_lower = short_name.to_lowercase();
+            let desc_lower = desc.to_lowercase();
+
+            let matched_full = name_lower.starts_with(&prefix_lower);
+            let matched_short = short_lower.starts_with(&prefix_lower);
+            let matched_part = name_lower.split([':', '_', '-']).any(|part| part.starts_with(&prefix_lower));
+            let matched_name_contains = name_lower.contains(&prefix_lower);
+            let matched_desc = prefix_lower.len() >= 3 && (desc_lower.split_whitespace().any(|w| w.starts_with(&prefix_lower)) || desc_lower.contains(&prefix_lower));
+
+            let tier = if matched_full {
+                Some(0)
+            } else if matched_short {
+                Some(1)
+            } else if matched_part {
+                Some(2)
+            } else if matched_name_contains {
+                Some(3)
+            } else if matched_desc {
+                Some(4)
+            } else {
+                None
+            };
+
+            if let Some(tier_score) = tier {
+                let canonical_key = *name;
+                if !seen_ids.insert(canonical_key) {
+                    continue;
+                }
+
+                let display_text = if name.contains(':') && (matched_short || matched_part || matched_desc) && !matched_full {
+                    format!("/{} ({})", name, short_name)
+                } else {
+                    format!("/{}", name)
+                };
+
+                scored_suggestions.push((
+                    tier_score,
+                    idx,
+                    TypeaheadSuggestion {
+                        text: display_text,
+                        description: desc.to_string(),
+                        source: TypeaheadSource::SlashCommand,
+                    },
+                ));
             }
         }
     }
 
-    suggestions
+    scored_suggestions.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    scored_suggestions.into_iter().map(|(_, _, s)| s).collect()
 }
 
 /// Compute typeahead suggestions for file references (e.g., `@src/main.rs`).
@@ -2766,7 +2805,13 @@ impl PromptInputState {
                 let new_cursor = match s.source {
                     TypeaheadSource::SlashCommand | TypeaheadSource::History => {
                         // Replace entire text; discard anything after cursor too.
-                        self.text = s.text.clone();
+                        // Strip any display alias suffix like " (writing-plans)"
+                        let cmd = if let Some(first) = s.text.split(" (").next() {
+                            first
+                        } else {
+                            &s.text
+                        };
+                        self.text = cmd.to_string();
                         self.text.len()
                     }
                     TypeaheadSource::FileRef => {

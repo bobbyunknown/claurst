@@ -790,15 +790,20 @@ async fn main() -> anyhow::Result<()> {
     } else {
         claurst_plugins::load_plugins(&cwd, &[]).await
     };
+    let plugin_commands: Vec<(String, String)> = plugin_registry
+        .all_command_defs()
+        .into_iter()
+        .map(|c| (c.name, format!("({}) {}", c.plugin_name, c.description)))
+        .collect();
+    claurst_plugins::set_global_hooks(plugin_registry.build_hook_registry());
+    claurst_plugins::set_global_registry(plugin_registry);
     {
-        let plugin_cmd_count = plugin_registry.all_command_defs().len();
-        let plugin_hook_count = plugin_registry
-            .build_hook_registry()
-            .values()
-            .map(|v| v.len())
-            .sum::<usize>();
+        let plugin_cmd_count = plugin_commands.len();
+        let plugin_hook_count = claurst_plugins::global_plugin_registry()
+            .map(|r| r.build_hook_registry().values().map(|v| v.len()).sum::<usize>())
+            .unwrap_or(0);
         info!(
-            plugins = plugin_registry.enabled_count(),
+            plugins = claurst_plugins::global_plugin_registry().map(|r| r.enabled_count()).unwrap_or(0),
             commands = plugin_cmd_count,
             hooks = plugin_hook_count,
             "Plugins loaded"
@@ -811,9 +816,11 @@ async fn main() -> anyhow::Result<()> {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        for mcp_server in plugin_registry.all_mcp_servers() {
-            if !existing_names.contains(&mcp_server.name) {
-                config.mcp_servers.push(mcp_server);
+        if let Some(r) = claurst_plugins::global_plugin_registry() {
+            for mcp_server in r.all_mcp_servers() {
+                if !existing_names.contains(&mcp_server.name) {
+                    config.mcp_servers.push(mcp_server);
+                }
             }
         }
     }
@@ -917,6 +924,7 @@ async fn main() -> anyhow::Result<()> {
             user_question_rx,
             pending_project_mcp,
             mcp_project_root,
+            plugin_commands,
         )
         .await
     };
@@ -1784,6 +1792,7 @@ async fn run_interactive(
     user_question_rx: Option<tokio::sync::mpsc::UnboundedReceiver<claurst_tools::UserQuestionEvent>>,
     pending_project_mcp: Vec<claurst_core::config::McpServerConfig>,
     mcp_project_root: Option<PathBuf>,
+    plugin_commands: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
     use claurst_commands::{execute_command, CommandContext, CommandResult};
     use claurst_bridge::{BridgeOutbound, TuiBridgeEvent};
@@ -1901,17 +1910,12 @@ async fn run_interactive(
     app.refresh_context_window_size();
     app.auto_compact_enabled = live_config.auto_compact;
 
-    // Populate plugin commands for TUI autocomplete and command palette.
-    if let Some(global_plugins) = claurst_plugins::global_plugin_registry() {
-        app.plugin_commands = global_plugins
-            .all_command_defs()
-            .into_iter()
-            .map(|c| (c.name, format!("({}) {}", c.plugin_name, c.description)))
-            .collect();
-        app.rebuild_command_palette();
-        app.rebuild_help_overlay();
-        app.refresh_prompt_input();
-    }
+    // Populate plugin commands and skills for TUI autocomplete and command palette.
+    app.plugin_commands = plugin_commands;
+    app.refresh_discovered_skills();
+    app.rebuild_command_palette();
+    app.rebuild_help_overlay();
+    app.refresh_prompt_input();
 
     // Background: keep the model registry fresh from models.dev for the whole
     // TUI session (opencode-style: refresh now, then every ~60 min, gated by a

@@ -2856,7 +2856,12 @@ fn render_prompt_suggestions(frame: &mut Frame, app: &App, area: Rect) {
         .saturating_sub(max_visible / 2)
         .min(suggestions.len().saturating_sub(max_visible));
     let end = (start + max_visible).min(suggestions.len());
-    let label_width = area.width.saturating_div(3).max(12) as usize;
+    let max_cmd_len = suggestions[start..end]
+        .iter()
+        .map(|s| s.text.len())
+        .max()
+        .unwrap_or(20);
+    let label_width = max_cmd_len.clamp(20, (area.width as usize).saturating_sub(25).max(20));
 
     for (row, suggestion) in suggestions[start..end].iter().enumerate() {
         let is_selected = start + row == selected;
@@ -2888,7 +2893,7 @@ fn render_prompt_suggestions(frame: &mut Frame, app: &App, area: Rect) {
                     spans.push(Span::styled(
                         truncate_text(
                             &suggestion.description,
-                            area.width.saturating_sub(label_width as u16 + 10) as usize,
+                            (area.width as usize).saturating_sub(label_width + 10),
                         ),
                         detail_style,
                     ));
