@@ -1505,7 +1505,7 @@ pub async fn execute_command(
     let project_dir = ctx.working_dir.clone();
     let registry = claurst_plugins::load_plugins(&project_dir, &[]).await;
     for cmd_def in registry.all_command_defs() {
-        if cmd_def.name == cmd_name {
+        if cmd_def.name == cmd_name || cmd_def.name.ends_with(&format!(":{}", cmd_name)) {
             let adapter = PluginSlashCommandAdapter { def: cmd_def };
             return Some(adapter.execute(args, ctx).await);
         }

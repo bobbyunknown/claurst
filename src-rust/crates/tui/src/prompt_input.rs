@@ -1088,7 +1088,11 @@ pub(crate) fn compute_slash_suggestions(input: &str, slash_commands: &[(&str, &s
     if let Some(cmd_prefix) = input.strip_prefix('/') {
         let prefix_lower = cmd_prefix.to_lowercase();
         for (name, desc) in slash_commands {
-            if name.to_lowercase().starts_with(&prefix_lower) {
+            let name_lower = name.to_lowercase();
+            let matches = name_lower.starts_with(&prefix_lower)
+                || name_lower.split(':').any(|part| part.starts_with(&prefix_lower))
+                || name_lower.contains(&prefix_lower);
+            if matches {
                 suggestions.push(TypeaheadSuggestion {
                     text: format!("/{}", name),
                     description: desc.to_string(),
