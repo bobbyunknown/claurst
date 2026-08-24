@@ -326,12 +326,34 @@ fn command_name_from_file(path: &Path, plugin_name: &str) -> String {
     format!("{}:{}", plugin_name, stem)
 }
 
-/// Pull the first non-empty line from a markdown file as a description.
+/// Pull the description from a markdown file (respecting YAML frontmatter if present).
 fn extract_description_from_markdown_file(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
+    let trimmed_content = content.trim();
+    if let Some(after_open) = trimmed_content.strip_prefix("---") {
+        if let Some(close_pos) = after_open.find("\n---") {
+            let frontmatter = &after_open[..close_pos];
+            for line in frontmatter.lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("description:") {
+                    let desc = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !desc.is_empty() {
+                        return Some(desc.to_string());
+                    }
+                }
+            }
+            let rest = after_open[close_pos + 4..].trim_start_matches(['\r', '\n']);
+            for line in rest.lines() {
+                let trimmed = line.trim_start_matches('#').trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("---") {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    for line in trimmed_content.lines() {
         let trimmed = line.trim_start_matches('#').trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.starts_with("---") {
             return Some(trimmed.to_string());
         }
     }

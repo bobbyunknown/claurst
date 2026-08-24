@@ -188,9 +188,8 @@ pub fn resolve_path(path_str: &str, cwd: &Path) -> PathBuf {
 ///   1. Project `.claurst/skills/` and `.agents/skills/` — walk up from `cwd`
 ///   2. Global `~/.claurst/skills/`
 ///   3. Global `~/.agents/skills/`
-///   4. Installed plugin skills: `~/.claurst/plugins/*/skills/`
-///   5. Configured extra paths from `SkillsConfig.paths`
-///   6. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
+///   4. Configured extra paths from `SkillsConfig.paths`
+///   5. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
 ///
 /// Returns a `HashMap` of `skill_name → DiscoveredSkill` (first match wins;
 /// duplicates from lower-priority sources are warned via `tracing::warn`).
@@ -240,17 +239,7 @@ pub fn discover_skills(
         add(scan_dir(&home.join(".agents").join("skills")));
     }
 
-    // ---- 4. Installed plugin skills: <claurst home>/plugins/*/skills/ --------
-    if let Ok(entries) = std::fs::read_dir(crate::config::Settings::config_dir().join("plugins")) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                add(scan_dir(&p.join("skills")));
-            }
-        }
-    }
-
-    // ---- 5. Configured extra paths ------------------------------------------
+    // ---- 4. Configured extra paths ------------------------------------------
     for path_str in &config_skills.paths {
         let path = resolve_path(path_str, cwd);
         add(scan_dir(&path));

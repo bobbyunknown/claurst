@@ -2806,15 +2806,10 @@ impl App {
             }
         }
 
-        // Add plugin commands (e.g. /superpowers:brainstorming and /brainstorming)
+        // Add plugin commands (e.g. /superpowers:brainstorming)
         for (name, desc) in &self.plugin_commands {
             if !cmds.iter().any(|(n, _)| n == name) {
                 cmds.push((name.clone(), desc.clone()));
-            }
-            if let Some(short_name) = name.split(':').next_back() {
-                if short_name != name && !cmds.iter().any(|(n, _)| n == short_name) {
-                    cmds.push((short_name.to_string(), desc.clone()));
-                }
             }
         }
 
