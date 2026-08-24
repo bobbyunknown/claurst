@@ -5,8 +5,10 @@
 //!   1. Project `.claurst/skills/` — walk up from `cwd`
 //!   2. Project `.agents/skills/`  — walk up from `cwd`
 //!   3. Global `~/.claurst/skills/`
-//!   4. Configured extra paths from `SkillsConfig.paths`
-//!   5. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
+//!   4. Global `~/.agents/skills/`
+//!   5. Installed plugin skills: `~/.claurst/plugins/*/skills/`
+//!   6. Configured extra paths from `SkillsConfig.paths`
+//!   7. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 /// A discovered skill loaded from a markdown file.
 #[derive(Debug, Clone)]
 pub struct DiscoveredSkill {
-    /// Skill name (from `name:` frontmatter or file stem).
+    /// Skill name (from `name:` frontmatter or file stem / directory name).
     pub name: String,
     /// One-line description (from `description:` frontmatter or default).
     pub description: String,
@@ -70,10 +72,19 @@ pub fn parse_skill_file(content: &str, path: &Path) -> Option<DiscoveredSkill> {
     };
 
     let name = name.unwrap_or_else(|| {
-        path.file_stem()
+        let stem = path
+            .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("unnamed")
-            .to_string()
+            .unwrap_or("unnamed");
+        if stem.eq_ignore_ascii_case("skill") {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("skill")
+                .to_string()
+        } else {
+            stem.to_string()
+        }
     });
     let description = description.unwrap_or_else(|| "Custom skill".to_string());
 
@@ -93,7 +104,7 @@ pub fn parse_skill_file(content: &str, path: &Path) -> Option<DiscoveredSkill> {
 // Directory scanning
 // ---------------------------------------------------------------------------
 
-/// Scan a single directory for `*.md` skill files.
+/// Scan a single directory for `*.md` skill files (including `<dir>/SKILL.md`).
 fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
     if !dir.is_dir() {
@@ -110,7 +121,7 @@ fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
             match std::fs::read_to_string(&path) {
                 Ok(content) => {
                     if let Some(skill) = parse_skill_file(&content, &path) {
@@ -121,10 +132,50 @@ fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
                     tracing::debug!(path = %path.display(), error = %err, "skill_discovery: read failed");
                 }
             }
+        } else if path.is_dir() {
+            let skill_md = path.join("SKILL.md");
+            let skill_md_lower = path.join("skill.md");
+            let target = if skill_md.is_file() {
+                Some(skill_md)
+            } else if skill_md_lower.is_file() {
+                Some(skill_md_lower)
+            } else {
+                None
+            };
+            if let Some(p) = target {
+                if let Ok(content) = std::fs::read_to_string(&p) {
+                    if let Some(skill) = parse_skill_file(&content, &p) {
+                        skills.push(skill);
+                    }
+                }
+            }
         }
     }
 
     skills
+}
+
+/// Resolve a path string that may start with `~` or be relative/absolute.
+pub fn resolve_path(path_str: &str, cwd: &Path) -> PathBuf {
+    let trimmed = path_str.trim();
+    if trimmed.starts_with("~/") || trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            if trimmed == "~" {
+                home
+            } else {
+                home.join(&trimmed[2..])
+            }
+        } else {
+            PathBuf::from(trimmed)
+        }
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +183,14 @@ fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
 // ---------------------------------------------------------------------------
 
 /// Discover all skills from all configured sources.
+///
+/// Search priority (first match wins for a given skill name):
+///   1. Project `.claurst/skills/` and `.agents/skills/` — walk up from `cwd`
+///   2. Global `~/.claurst/skills/`
+///   3. Global `~/.agents/skills/`
+///   4. Installed plugin skills: `~/.claurst/plugins/*/skills/`
+///   5. Configured extra paths from `SkillsConfig.paths`
+///   6. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
 ///
 /// Returns a `HashMap` of `skill_name → DiscoveredSkill` (first match wins;
 /// duplicates from lower-priority sources are warned via `tracing::warn`).
@@ -176,18 +235,28 @@ pub fn discover_skills(
         &crate::config::Settings::config_dir().join("skills"),
     ));
 
-    // ---- 3. Configured extra paths ------------------------------------------
+    // ---- 3. Global .agents skills: ~/.agents/skills/ -------------------------
+    if let Some(home) = dirs::home_dir() {
+        add(scan_dir(&home.join(".agents").join("skills")));
+    }
+
+    // ---- 4. Installed plugin skills: <claurst home>/plugins/*/skills/ --------
+    if let Ok(entries) = std::fs::read_dir(crate::config::Settings::config_dir().join("plugins")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                add(scan_dir(&p.join("skills")));
+            }
+        }
+    }
+
+    // ---- 5. Configured extra paths ------------------------------------------
     for path_str in &config_skills.paths {
-        let path = Path::new(path_str);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
+        let path = resolve_path(path_str, cwd);
         add(scan_dir(&path));
     }
 
-    // ---- 4. Git URL skills (cached) -----------------------------------------
+    // ---- 6. Git URL skills (cached) -----------------------------------------
     for url in &config_skills.urls {
         if let Some(git_skills) = fetch_git_skills(url) {
             add(git_skills);
@@ -347,6 +416,19 @@ mod tests {
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"review"));
         assert!(names.contains(&"debug"));
+    }
+
+    #[test]
+    fn test_scan_dir_finds_directory_skills() {
+        let tmp = make_temp_dir();
+        let nested = tmp.path().join("my-tool");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_file(&nested, "SKILL.md", "---\ndescription: Directory skill\n---\nDo work.");
+
+        let skills = scan_dir(tmp.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "my-tool");
+        assert_eq!(skills[0].description, "Directory skill");
     }
 
     #[test]

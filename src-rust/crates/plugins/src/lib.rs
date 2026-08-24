@@ -624,9 +624,10 @@ mod tests {
     #[tokio::test]
     async fn load_plugins_empty_dirs() {
         let tmp = TempDir::new().unwrap();
-        let reg = load_plugins(tmp.path(), &[]).await;
-        assert_eq!(reg.plugin_count(), 0);
-        assert_eq!(reg.error_count(), 0);
+        let (plugins, errors) =
+            discover_plugins(&[project_plugins_dir(tmp.path())], PluginSource::Project).await;
+        assert_eq!(plugins.len(), 0);
+        assert_eq!(errors.len(), 0);
     }
 
     #[tokio::test]
@@ -639,10 +640,11 @@ mod tests {
             &serde_json::json!({ "name": "test-plugin", "version": "1.0.0", "description": "A test plugin" }),
         );
 
-        let reg = load_plugins(tmp.path(), &[]).await;
-        assert_eq!(reg.plugin_count(), 1);
-        assert!(reg.get("test-plugin").is_some());
-        assert!(reg.is_enabled("test-plugin"));
+        let (plugins, errors) =
+            discover_plugins(&[project_plugins_dir(tmp.path())], PluginSource::Project).await;
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(errors.len(), 0);
+        assert_eq!(plugins[0].name, "test-plugin");
     }
 
     #[test]

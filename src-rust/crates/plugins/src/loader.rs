@@ -224,6 +224,11 @@ pub fn collect_command_defs(plugin: &LoadedPlugin) -> Vec<crate::plugin::PluginC
         collect_markdown_commands(cmd_dir, &plugin.name, capabilities.clone(), &mut defs);
     }
 
+    // Commands/skills from the `skills/` directory.
+    if let Some(ref skills_dir) = plugin.skills_path {
+        collect_markdown_commands(skills_dir, &plugin.name, capabilities.clone(), &mut defs);
+    }
+
     // Extra commands declared in the manifest.
     for rel_path in &plugin.manifest.commands {
         let abs = plugin.path.join(rel_path.trim_start_matches("./"));

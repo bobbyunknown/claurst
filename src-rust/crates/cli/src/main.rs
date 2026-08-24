@@ -1901,6 +1901,18 @@ async fn run_interactive(
     app.refresh_context_window_size();
     app.auto_compact_enabled = live_config.auto_compact;
 
+    // Populate plugin commands for TUI autocomplete and command palette.
+    if let Some(global_plugins) = claurst_plugins::global_plugin_registry() {
+        app.plugin_commands = global_plugins
+            .all_command_defs()
+            .into_iter()
+            .map(|c| (c.name, format!("({}) {}", c.plugin_name, c.description)))
+            .collect();
+        app.rebuild_command_palette();
+        app.rebuild_help_overlay();
+        app.refresh_prompt_input();
+    }
+
     // Background: keep the model registry fresh from models.dev for the whole
     // TUI session (opencode-style: refresh now, then every ~60 min, gated by a
     // 5-min TTL). The fetched JSON is saved as a cache file; the App reloads it

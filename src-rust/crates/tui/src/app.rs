@@ -908,6 +908,10 @@ pub struct App {
     pub notifications: NotificationQueue,
     /// Scroll offset for error modal text (in lines).
     pub error_modal_scroll_offset: usize,
+    /// Discovered skills cached for autocomplete and command palette.
+    pub discovered_skills: Vec<(String, String)>,
+    /// Plugin commands cached for autocomplete and command palette.
+    pub plugin_commands: Vec<(String, String)>,
     /// Plugin hint banners.
     pub plugin_hints: Vec<PluginHintBanner>,
     /// Optional session title shown in the status bar.
@@ -1334,6 +1338,8 @@ impl App {
             bridge_state: BridgeConnectionState::Disconnected,
             notifications: NotificationQueue::new(),
             error_modal_scroll_offset: 0,
+            discovered_skills: Vec::new(),
+            plugin_commands: Vec::new(),
             plugin_hints: Vec::new(),
             session_title: None,
             remote_session_url: None,
@@ -2761,6 +2767,114 @@ impl App {
         self.history_index = self.prompt_input.history_pos;
     }
 
+    /// Refresh the list of discovered skills from disk and settings.
+    pub fn refresh_discovered_skills(&mut self) {
+        let cwd = self
+            .config
+            .project_dir
+            .as_deref()
+            .or_else(|| self.current_dir.as_deref().map(std::path::Path::new))
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let discovered = claurst_core::discover_skills(cwd, &self.config.skills);
+        let mut list: Vec<(String, String)> = discovered
+            .into_iter()
+            .map(|(name, skill)| (name, skill.description))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        self.discovered_skills = list;
+    }
+
+    /// Return all slash commands available: built-in, custom templates, and discovered skills.
+    pub fn all_slash_commands(&self) -> Vec<(String, String)> {
+        let mut cmds: Vec<(String, String)> = PROMPT_SLASH_COMMANDS
+            .iter()
+            .map(|(n, d)| ((*n).to_string(), (*d).to_string()))
+            .collect();
+
+        // Add custom command templates from settings
+        for (name, template) in &self.config.commands {
+            if !cmds.iter().any(|(n, _)| n == name) {
+                let desc = template.description.as_deref().unwrap_or("Custom command");
+                cmds.push((name.clone(), desc.to_string()));
+            }
+        }
+
+        // Add discovered skills
+        for (name, desc) in &self.discovered_skills {
+            if !cmds.iter().any(|(n, _)| n == name) {
+                cmds.push((name.clone(), desc.clone()));
+            }
+        }
+
+        // Add plugin commands (e.g. /superpowers:brainstorming)
+        for (name, desc) in &self.plugin_commands {
+            if !cmds.iter().any(|(n, _)| n == name) {
+                cmds.push((name.clone(), desc.clone()));
+            }
+        }
+
+        cmds
+    }
+
+    /// Rebuild command palette items to include built-in commands, templates, and discovered skills.
+    pub fn rebuild_command_palette(&mut self) {
+        let all_cmds = self.all_slash_commands();
+        let items: Vec<SelectItem> = all_cmds
+            .into_iter()
+            .map(|(name, desc)| {
+                let is_skill = self.discovered_skills.iter().any(|(s, _)| s == &name);
+                let is_custom = self.config.commands.contains_key(&name);
+                let is_plugin = self.plugin_commands.iter().any(|(s, _)| s == &name);
+                let category = if is_skill {
+                    "Skills".to_string()
+                } else if is_plugin {
+                    "Plugins".to_string()
+                } else if is_custom {
+                    "Custom".to_string()
+                } else {
+                    help_command_category(&name).to_string()
+                };
+                SelectItem {
+                    id: format!("/{}", name),
+                    title: format!("/{}", name),
+                    description: desc,
+                    category,
+                    badge: None,
+                }
+            })
+            .collect();
+        self.command_palette = DialogSelectState::new("Command Palette", items);
+    }
+
+    /// Rebuild full-screen help overlay entries.
+    pub fn rebuild_help_overlay(&mut self) {
+        let all_cmds = self.all_slash_commands();
+        let entries: Vec<HelpEntry> = all_cmds
+            .into_iter()
+            .map(|(name, description)| {
+                let is_skill = self.discovered_skills.iter().any(|(s, _)| s == &name);
+                let is_custom = self.config.commands.contains_key(&name);
+                let is_plugin = self.plugin_commands.iter().any(|(s, _)| s == &name);
+                let category = if is_skill {
+                    "Skills".to_string()
+                } else if is_plugin {
+                    "Plugins".to_string()
+                } else if is_custom {
+                    "Custom".to_string()
+                } else {
+                    help_command_category(&name).to_string()
+                };
+                HelpEntry {
+                    name,
+                    aliases: String::new(),
+                    description,
+                    category,
+                }
+            })
+            .collect();
+        self.help_overlay.populate_from_commands(entries);
+    }
+
     pub fn refresh_prompt_input(&mut self) {
         self.prompt_input.mode = self.prompt_mode();
         if self.file_injection_dialog.visible {
@@ -2770,7 +2884,12 @@ impl App {
         }
         let file_autocomplete_limit = self.config.file_autocomplete_limit;
         let file_autocomplete_show_hidden = self.config.file_autocomplete_show_hidden_files;
-        self.prompt_input.update_suggestions(PROMPT_SLASH_COMMANDS, file_autocomplete_limit, file_autocomplete_show_hidden);
+        let all_cmds = self.all_slash_commands();
+        let cmd_refs: Vec<(&str, &str)> = all_cmds
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        self.prompt_input.update_suggestions(&cmd_refs, file_autocomplete_limit, file_autocomplete_show_hidden);
         self.sync_legacy_prompt_fields();
     }
 

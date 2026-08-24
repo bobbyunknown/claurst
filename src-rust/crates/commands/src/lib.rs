@@ -1375,10 +1375,18 @@ impl SlashCommand for TemplateCommand {
         let mut words = args.split_whitespace();
         let arg1 = words.next().unwrap_or("");
         let arg2 = words.next().unwrap_or("");
-        let prompt = self.template.template
-            .replace("$ARGUMENTS", args)
-            .replace("$1", arg1)
-            .replace("$2", arg2);
+        let prompt = if !args.trim().is_empty()
+            && !self.template.template.contains("$ARGUMENTS")
+            && !self.template.template.contains("$1")
+        {
+            format!("{}\n\n{}", self.template.template, args.trim())
+        } else {
+            self.template
+                .template
+                .replace("$ARGUMENTS", args)
+                .replace("$1", arg1)
+                .replace("$2", arg2)
+        };
         CommandResult::UserMessage(prompt)
     }
 }
@@ -1414,10 +1422,17 @@ impl SlashCommand for SkillCommand {
         let mut words = args.split_whitespace();
         let arg1 = words.next().unwrap_or("");
         let arg2 = words.next().unwrap_or("");
-        let prompt = self.template
-            .replace("$ARGUMENTS", args)
-            .replace("$1", arg1)
-            .replace("$2", arg2);
+        let prompt = if !args.trim().is_empty()
+            && !self.template.contains("$ARGUMENTS")
+            && !self.template.contains("$1")
+        {
+            format!("{}\n\n{}", self.template, args.trim())
+        } else {
+            self.template
+                .replace("$ARGUMENTS", args)
+                .replace("$1", arg1)
+                .replace("$2", arg2)
+        };
         CommandResult::UserMessage(prompt)
     }
 }
