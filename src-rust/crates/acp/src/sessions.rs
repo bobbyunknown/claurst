@@ -92,10 +92,14 @@ mod tests {
         assert!(registry.get(&id).is_none());
 
         registry.insert(Arc::clone(&state));
-        let fetched = registry.get(&id).expect("session should be present after insert");
+        let fetched = registry
+            .get(&id)
+            .expect("session should be present after insert");
         assert!(Arc::ptr_eq(&fetched, &state));
 
-        let removed = registry.remove(&id).expect("session should be present to remove");
+        let removed = registry
+            .remove(&id)
+            .expect("session should be present to remove");
         assert!(Arc::ptr_eq(&removed, &state));
         assert!(registry.get(&id).is_none());
     }

@@ -192,24 +192,25 @@ pub fn resolve_path(path_str: &str, cwd: &Path) -> PathBuf {
 ///   5. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
 ///
 /// Returns a `HashMap` of `skill_name → DiscoveredSkill` (first match wins;
-/// duplicates from lower-priority sources are warned via `tracing::warn`).
+/// duplicates from lower-priority sources are shadowed (debug-logged)).
 pub fn discover_skills(
     cwd: &Path,
     config_skills: &crate::config::SkillsConfig,
 ) -> HashMap<String, DiscoveredSkill> {
     let mut all: HashMap<String, DiscoveredSkill> = HashMap::new();
-    let mut warn_duplicates: Vec<String> = Vec::new();
 
-    // Inline closure: insert a batch, warning on duplicates.
+    // Inline closure: insert a batch, ignoring exact duplicate paths and logging shadows as debug.
     let mut add = |skills: Vec<DiscoveredSkill>| {
         for skill in skills {
             if let Some(existing) = all.get(&skill.name) {
-                warn_duplicates.push(format!(
-                    "Duplicate skill '{}' found at {} (keeping {})",
-                    skill.name,
-                    skill.source_path.display(),
-                    existing.source_path.display()
-                ));
+                if existing.source_path != skill.source_path {
+                    tracing::debug!(
+                        "Skill '{}' shadowed at {} (keeping {})",
+                        skill.name,
+                        skill.source_path.display(),
+                        existing.source_path.display()
+                    );
+                }
             } else {
                 all.insert(skill.name.clone(), skill);
             }
@@ -252,11 +253,6 @@ pub fn discover_skills(
         }
     }
 
-    // Emit warnings for any duplicate skill names encountered.
-    for w in &warn_duplicates {
-        tracing::warn!("{}", w);
-    }
-
     all
 }
 
@@ -273,10 +269,7 @@ fn fetch_git_skills(url: &str) -> Option<Vec<DiscoveredSkill>> {
     let cache_dir = dirs::cache_dir()?.join("claurst").join("skills");
 
     // Use the last path segment of the URL as the local directory name.
-    let repo_name = url
-        .split('/')
-        .next_back()?
-        .trim_end_matches(".git");
+    let repo_name = url.split('/').next_back()?.trim_end_matches(".git");
 
     if repo_name.is_empty() {
         tracing::warn!(url, "skill_discovery: cannot derive repo name from git URL");
@@ -350,7 +343,8 @@ mod tests {
 
     #[test]
     fn test_parse_with_frontmatter() {
-        let content = "---\nname: review\ndescription: Review code changes\n---\n\nPlease review $ARGUMENTS";
+        let content =
+            "---\nname: review\ndescription: Review code changes\n---\n\nPlease review $ARGUMENTS";
         let path = PathBuf::from("review.md");
         let skill = parse_skill_file(content, &path).unwrap();
         assert_eq!(skill.name, "review");
@@ -396,7 +390,11 @@ mod tests {
     #[test]
     fn test_scan_dir_finds_skills() {
         let tmp = make_temp_dir();
-        write_file(tmp.path(), "review.md", "---\nname: review\n---\nReview $ARGUMENTS");
+        write_file(
+            tmp.path(),
+            "review.md",
+            "---\nname: review\n---\nReview $ARGUMENTS",
+        );
         write_file(tmp.path(), "debug.md", "Debug help.");
         write_file(tmp.path(), "not-md.txt", "ignored");
 
@@ -412,7 +410,11 @@ mod tests {
         let tmp = make_temp_dir();
         let nested = tmp.path().join("my-tool");
         std::fs::create_dir_all(&nested).unwrap();
-        write_file(&nested, "SKILL.md", "---\ndescription: Directory skill\n---\nDo work.");
+        write_file(
+            &nested,
+            "SKILL.md",
+            "---\ndescription: Directory skill\n---\nDo work.",
+        );
 
         let skills = scan_dir(tmp.path());
         assert_eq!(skills.len(), 1);
@@ -433,7 +435,11 @@ mod tests {
         let tmp = make_temp_dir();
         let skills_dir = tmp.path().join(".claurst").join("skills");
         std::fs::create_dir_all(&skills_dir).unwrap();
-        write_file(&skills_dir, "myskill.md", "---\nname: myskill\ndescription: Test\n---\nDo it.");
+        write_file(
+            &skills_dir,
+            "myskill.md",
+            "---\nname: myskill\ndescription: Test\n---\nDo it.",
+        );
 
         let config = crate::config::SkillsConfig::default();
         let discovered = discover_skills(tmp.path(), &config);
@@ -445,7 +451,11 @@ mod tests {
     fn test_discover_extra_paths() {
         let tmp = make_temp_dir();
         let extra = make_temp_dir();
-        write_file(extra.path(), "extra.md", "---\nname: extra\n---\nExtra skill.");
+        write_file(
+            extra.path(),
+            "extra.md",
+            "---\nname: extra\n---\nExtra skill.",
+        );
 
         let config = crate::config::SkillsConfig {
             paths: vec![extra.path().to_str().unwrap().to_string()],
@@ -460,10 +470,18 @@ mod tests {
         let tmp = make_temp_dir();
         let proj_skills = tmp.path().join(".claurst").join("skills");
         std::fs::create_dir_all(&proj_skills).unwrap();
-        write_file(&proj_skills, "dup.md", "---\nname: dup\ndescription: project\n---\nProject.");
+        write_file(
+            &proj_skills,
+            "dup.md",
+            "---\nname: dup\ndescription: project\n---\nProject.",
+        );
 
         let extra = make_temp_dir();
-        write_file(extra.path(), "dup.md", "---\nname: dup\ndescription: extra\n---\nExtra.");
+        write_file(
+            extra.path(),
+            "dup.md",
+            "---\nname: dup\ndescription: extra\n---\nExtra.",
+        );
 
         let config = crate::config::SkillsConfig {
             paths: vec![extra.path().to_str().unwrap().to_string()],
