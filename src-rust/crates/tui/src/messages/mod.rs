@@ -1084,15 +1084,36 @@ pub fn extract_tool_summary(tool_name: &str, input: &serde_json::Value) -> Strin
             truncate(task.lines().next().unwrap_or(""), 60)
         }
         _ => {
-            // First string value from the input object
             if let Some(obj) = input.as_object() {
-                for v in obj.values() {
+                // Priority keys for tool inputs
+                for priority_key in &[
+                    "query",
+                    "concept",
+                    "prompt",
+                    "command",
+                    "pattern",
+                    "path",
+                    "file_path",
+                    "key",
+                    "name",
+                    "id",
+                    "action",
+                ] {
+                    if let Some(s) = obj.get(*priority_key).and_then(|v| v.as_str()) {
+                        if !s.trim().is_empty() {
+                            return format!("{}: {}", tool_name, truncate(s, 50));
+                        }
+                    }
+                }
+                for (k, v) in obj {
                     if let Some(s) = v.as_str() {
-                        return truncate(s, 60);
+                        if !s.trim().is_empty() {
+                            return format!("{}({}={})", tool_name, k, truncate(s, 40));
+                        }
                     }
                 }
             }
-            String::new()
+            tool_name.to_string()
         }
     }
 }

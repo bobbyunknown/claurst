@@ -120,6 +120,7 @@ impl RmcpClientBackend {
         let transport = TokioChildProcess::new(Command::new(&command).configure(|cmd| {
             cmd.args(&config.args);
             cmd.envs(&config.env);
+            cmd.stderr(std::process::Stdio::piped());
         }))
         .map_err(|e| {
             anyhow::anyhow!(

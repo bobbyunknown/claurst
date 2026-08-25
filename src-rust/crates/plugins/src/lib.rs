@@ -452,6 +452,50 @@ pub fn format_plugin_info(registry: &PluginRegistry, name: &str) -> String {
     }
 }
 
+/// Install a plugin from a local path, git URL, or marketplace name.
+pub async fn install_plugin(target: &str) -> Result<String, PluginError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(PluginError::Io {
+            path: String::new(),
+            message: "No plugin source provided".to_string(),
+        });
+    }
+
+    let is_remote = target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("git@")
+        || target.ends_with(".git")
+        || (target.contains('/') && !Path::new(target).exists() && target.split('/').count() == 2);
+
+    if is_remote {
+        let installed = marketplace::marketplace_install(target)
+            .await
+            .map_err(|e| PluginError::Io {
+                path: target.to_string(),
+                message: e,
+            })?;
+        return Ok(installed.name);
+    }
+
+    let local_path = Path::new(target);
+    if local_path.exists() {
+        return install_plugin_from_path(local_path);
+    }
+
+    // Try marketplace install as a fallback
+    match marketplace::marketplace_install(target).await {
+        Ok(installed) => Ok(installed.name),
+        Err(_) => Err(PluginError::Io {
+            path: target.to_string(),
+            message: format!(
+                "Local path '{}' does not exist and plugin was not found in marketplace",
+                target
+            ),
+        }),
+    }
+}
+
 /// Install a plugin from a local path.
 ///
 /// Copies the plugin directory into `~/.claurst/plugins/` and returns the
@@ -465,14 +509,24 @@ pub fn install_plugin_from_path(source_path: &Path) -> Result<String, PluginErro
         });
     }
 
-    let manifest_path = if source_path.join("plugin.json").exists() {
-        source_path.join("plugin.json")
-    } else if source_path.join("plugin.toml").exists() {
-        source_path.join("plugin.toml")
+    let claude_plugin_json = source_path.join(".claude-plugin").join("plugin.json");
+    let claude_mkt_json = source_path.join(".claude-plugin").join("marketplace.json");
+    let json_path = source_path.join("plugin.json");
+    let toml_path = source_path.join("plugin.toml");
+
+    let manifest_path = if claude_plugin_json.exists() {
+        claude_plugin_json
+    } else if claude_mkt_json.exists() {
+        claude_mkt_json
+    } else if json_path.exists() {
+        json_path
+    } else if toml_path.exists() {
+        toml_path
     } else {
         return Err(PluginError::InvalidManifest {
             path: source_path.to_string_lossy().into_owned(),
-            message: "No plugin.json or plugin.toml found in directory".to_string(),
+            message: "No .claude-plugin/plugin.json, plugin.json or plugin.toml found in directory"
+                .to_string(),
         });
     };
 
@@ -481,7 +535,7 @@ pub fn install_plugin_from_path(source_path: &Path) -> Result<String, PluginErro
         message: e.to_string(),
     })?;
 
-    let manifest = if manifest_path
+    let mut manifest = if manifest_path
         .extension()
         .map(|e| e == "toml")
         .unwrap_or(false)
@@ -494,6 +548,14 @@ pub fn install_plugin_from_path(source_path: &Path) -> Result<String, PluginErro
         path: manifest_path.to_string_lossy().into_owned(),
         message: e.to_string(),
     })?;
+
+    if manifest.name.trim().is_empty() {
+        manifest.name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin")
+            .to_string();
+    }
 
     let plugin_name = manifest.name.clone();
 

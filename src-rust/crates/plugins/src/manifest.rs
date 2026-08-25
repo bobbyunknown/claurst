@@ -36,6 +36,7 @@ pub struct PluginAuthor {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PluginMcpServer {
     /// Server name/key used to identify it in the running session.
+    #[serde(default)]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -60,6 +61,7 @@ fn default_mcp_type() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginLspServer {
+    #[serde(default)]
     pub name: String,
     pub command: String,
     #[serde(default)]

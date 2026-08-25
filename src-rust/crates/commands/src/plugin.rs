@@ -115,12 +115,12 @@ impl SlashCommand for PluginCommand {
             }
             claurst_plugins::PluginSubCommand::Install(ref path) if path.is_empty() => {
                 CommandResult::Error(
-                    "Usage: /plugin install <path>\nProvide the path to a local plugin directory."
+                    "Usage: /plugin install <path-or-git-url>\nProvide a local path, git URL (e.g. https://github.com/org/repo), or marketplace name."
                         .to_string(),
                 )
             }
             claurst_plugins::PluginSubCommand::Install(path) => {
-                let result = claurst_plugins::install_plugin_from_path(std::path::Path::new(&path));
+                let result = claurst_plugins::install_plugin(&path).await;
                 match result {
                     Ok(name) => CommandResult::Message(format!(
                         "Plugin '{}' installed successfully. Run `/plugin reload` to activate it.",
@@ -133,6 +133,16 @@ impl SlashCommand for PluginCommand {
                 let old_registry = get_registry(&project_dir).await;
                 let (new_registry, diff) =
                     claurst_plugins::reload_plugins(&old_registry, &project_dir, &[]).await;
+
+                // Sync newly discovered plugin MCP servers into ctx.config
+                let existing_names: std::collections::HashSet<String> =
+                    ctx.config.mcp_servers.iter().map(|s| s.name.clone()).collect();
+                for mcp_server in new_registry.all_mcp_servers() {
+                    if !existing_names.contains(&mcp_server.name) {
+                        ctx.config.mcp_servers.push(mcp_server);
+                    }
+                }
+
                 CommandResult::Message(claurst_plugins::format_reload_summary(&new_registry, &diff))
             }
             claurst_plugins::PluginSubCommand::Help => CommandResult::Message(
@@ -142,7 +152,7 @@ impl SlashCommand for PluginCommand {
                      /plugin info <name>  — show plugin details\n\
                      /plugin enable <name>   — enable a plugin\n\
                      /plugin disable <name>  — disable a plugin\n\
-                     /plugin install <path>  — install plugin from local path\n\
+                     /plugin install <path-or-url>  — install plugin from local path or git URL\n\
                      /plugin reload       — reload plugins from disk"
                     .to_string(),
             ),
@@ -171,6 +181,19 @@ impl SlashCommand for ReloadPluginsCommand {
         let old_registry = claurst_plugins::load_plugins(&project_dir, &[]).await;
         let (new_registry, diff) =
             claurst_plugins::reload_plugins(&old_registry, &project_dir, &[]).await;
+
+        // Sync newly discovered plugin MCP servers into ctx.config
+        let existing_names: std::collections::HashSet<String> = ctx
+            .config
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        for mcp_server in new_registry.all_mcp_servers() {
+            if !existing_names.contains(&mcp_server.name) {
+                ctx.config.mcp_servers.push(mcp_server);
+            }
+        }
 
         CommandResult::Message(claurst_plugins::format_reload_summary(&new_registry, &diff))
     }

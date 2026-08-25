@@ -103,13 +103,14 @@ fn parse_hooks_events_map(
     let obj = value.as_object()?;
     let mut events: HashMap<String, Vec<PluginHookMatcher>> = HashMap::new();
 
-    for (event_name, matchers_val) in obj {
+    for (raw_event_name, matchers_val) in obj {
+        let event_name = normalize_hook_event_name(raw_event_name);
         let matchers_arr = match matchers_val.as_array() {
             Some(a) => a,
             None => {
                 tracing::warn!(
                     "Plugin hooks: expected array for event '{}', got something else",
-                    event_name
+                    raw_event_name
                 );
                 continue;
             }
@@ -117,24 +118,80 @@ fn parse_hooks_events_map(
 
         let mut parsed_matchers: Vec<PluginHookMatcher> = Vec::new();
         for mv in matchers_arr {
-            match serde_json::from_value::<PluginHookMatcher>(mv.clone()) {
-                Ok(m) => parsed_matchers.push(m),
-                Err(e) => {
-                    tracing::warn!(
-                        "Plugin hooks: failed to parse matcher for '{}': {}",
-                        event_name,
-                        e
-                    );
+            if let Ok(m) = serde_json::from_value::<PluginHookMatcher>(mv.clone()) {
+                if !m.hooks.is_empty() {
+                    parsed_matchers.push(m);
+                    continue;
                 }
+            }
+            if let Ok(entry) =
+                serde_json::from_value::<crate::manifest::PluginHookEntry>(mv.clone())
+            {
+                if !entry.command.is_empty() {
+                    parsed_matchers.push(PluginHookMatcher {
+                        matcher: entry.matcher.clone(),
+                        hooks: vec![entry],
+                    });
+                    continue;
+                }
+            }
+            if let Some(cmd) = mv.get("command").and_then(|c| c.as_str()) {
+                let matcher = mv.get("matcher").and_then(|m| m.as_str()).map(String::from);
+                let blocking = mv
+                    .get("blocking")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                parsed_matchers.push(PluginHookMatcher {
+                    matcher: matcher.clone(),
+                    hooks: vec![crate::manifest::PluginHookEntry {
+                        command: cmd.to_string(),
+                        matcher,
+                        blocking,
+                    }],
+                });
             }
         }
 
         if !parsed_matchers.is_empty() {
-            events.insert(event_name.clone(), parsed_matchers);
+            events.insert(event_name, parsed_matchers);
         }
     }
 
     Some(events)
+}
+
+fn normalize_hook_event_name(raw: &str) -> String {
+    match raw {
+        "sessionStart" | "SessionStart" => "SessionStart".to_string(),
+        "sessionEnd" | "SessionEnd" => "SessionEnd".to_string(),
+        "userPromptSubmit" | "userPromptSubmitted" | "UserPromptSubmit" => {
+            "UserPromptSubmit".to_string()
+        }
+        "preToolUse" | "PreToolUse" => "PreToolUse".to_string(),
+        "postToolUse" | "PostToolUse" => "PostToolUse".to_string(),
+        "postToolUseFailure" | "PostToolUseFailure" => "PostToolUseFailure".to_string(),
+        "permissionDenied" | "PermissionDenied" => "PermissionDenied".to_string(),
+        "stop" | "agentStop" | "Stop" => "Stop".to_string(),
+        "stopFailure" | "StopFailure" => "StopFailure".to_string(),
+        "subagentStart" | "SubagentStart" => "SubagentStart".to_string(),
+        "subagentStop" | "SubagentStop" => "SubagentStop".to_string(),
+        "preCompact" | "PreCompact" => "PreCompact".to_string(),
+        "postCompact" | "PostCompact" => "PostCompact".to_string(),
+        "permissionRequest" | "PermissionRequest" => "PermissionRequest".to_string(),
+        "setup" | "Setup" => "Setup".to_string(),
+        "teammateIdle" | "TeammateIdle" => "TeammateIdle".to_string(),
+        "taskCreated" | "TaskCreated" => "TaskCreated".to_string(),
+        "taskCompleted" | "TaskCompleted" => "TaskCompleted".to_string(),
+        "elicitation" | "Elicitation" => "Elicitation".to_string(),
+        "elicitationResult" | "ElicitationResult" => "ElicitationResult".to_string(),
+        "configChange" | "ConfigChange" => "ConfigChange".to_string(),
+        "worktreeCreate" | "WorktreeCreate" => "WorktreeCreate".to_string(),
+        "worktreeRemove" | "WorktreeRemove" => "WorktreeRemove".to_string(),
+        "instructionsLoaded" | "InstructionsLoaded" => "InstructionsLoaded".to_string(),
+        "cwdChanged" | "CwdChanged" => "CwdChanged".to_string(),
+        "fileChanged" | "FileChanged" => "FileChanged".to_string(),
+        other => other.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -166,16 +223,27 @@ pub fn run_hook_sync(hook: &RegisteredHook, event_json: &str) -> HookOutcome {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let command_expanded = hook
+        .command
+        .replace("${CLAUDE_PLUGIN_ROOT}", &hook.plugin_root)
+        .replace("${COPILOT_PLUGIN_ROOT}", &hook.plugin_root)
+        .replace("${PLUGIN_ROOT}", &hook.plugin_root)
+        .replace("$CLAUDE_PLUGIN_ROOT", &hook.plugin_root)
+        .replace("$COPILOT_PLUGIN_ROOT", &hook.plugin_root)
+        .replace("$PLUGIN_ROOT", &hook.plugin_root);
+
     let mut child = match Command::new(if cfg!(windows) { "cmd" } else { "sh" })
         .args(if cfg!(windows) {
-            vec!["/C", &hook.command]
+            vec!["/C", &command_expanded]
         } else {
-            vec!["-c", &hook.command]
+            vec!["-c", &command_expanded]
         })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("CLAUDE_PLUGIN_ROOT", &hook.plugin_root)
+        .env("COPILOT_PLUGIN_ROOT", &hook.plugin_root)
+        .env("PLUGIN_ROOT", &hook.plugin_root)
         .env("CLAUDE_PLUGIN_NAME", &hook.plugin_name)
         .spawn()
     {

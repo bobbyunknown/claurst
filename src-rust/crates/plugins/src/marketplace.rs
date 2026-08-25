@@ -106,8 +106,67 @@ pub async fn marketplace_check_updates_all() -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// Install a plugin by name from the marketplace, or from a URL directly.
+/// Install a plugin by name from the marketplace, git URL, or direct archive URL.
 pub async fn marketplace_install(name_or_url: &str) -> Result<InstalledPlugin, String> {
+    let name_trimmed = name_or_url.trim();
+
+    // Check if it is a git URL or owner/repo shorthand
+    let is_git = name_trimmed.starts_with("git@")
+        || name_trimmed.ends_with(".git")
+        || name_trimmed.starts_with("https://github.com/")
+        || name_trimmed.starts_with("http://github.com/")
+        || (name_trimmed.contains('/')
+            && !name_trimmed.starts_with("http")
+            && name_trimmed.split('/').count() == 2);
+
+    if is_git {
+        let git_url = if !name_trimmed.starts_with("http") && !name_trimmed.starts_with("git@") {
+            format!("https://github.com/{}.git", name_trimmed)
+        } else {
+            name_trimmed.to_string()
+        };
+
+        let plugin_name = git_url
+            .split('/')
+            .next_back()
+            .unwrap_or("plugin")
+            .trim_end_matches(".git");
+
+        let install_dir = plugin_install_dir(plugin_name);
+        if install_dir.exists() {
+            let _ = std::fs::remove_dir_all(&install_dir);
+        }
+        if let Some(parent) = install_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let output = tokio::process::Command::new("git")
+            .args([
+                "clone",
+                "--depth=1",
+                "--single-branch",
+                &git_url,
+                install_dir.to_str().unwrap_or("."),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run git clone: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("git clone failed: {stderr}"));
+        }
+
+        // Try reading version/description from manifest
+        let manifest_info = read_plugin_manifest_info(&install_dir);
+        return Ok(InstalledPlugin {
+            name: plugin_name.to_string(),
+            version: manifest_info.0,
+            install_path: install_dir,
+            description: manifest_info.1,
+        });
+    }
+
     let entry = if name_or_url.starts_with("http") {
         // Direct URL install
         MarketplaceEntry {
@@ -198,12 +257,86 @@ pub async fn marketplace_update(name: &str) -> Result<Option<String>, String> {
         .find(|e| e.name == name)
         .ok_or_else(|| format!("Plugin '{}' not found in marketplace", name))?;
 
-    if latest.version == current.version {
-        return Ok(None); // Already up to date
+    if latest.version != current.version {
+        marketplace_install(name).await?;
+        Ok(Some(latest.version.clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_plugin_manifest_info(path: &std::path::Path) -> (String, String) {
+    let claude_plugin_json = path.join(".claude-plugin").join("plugin.json");
+    let json_path = path.join("plugin.json");
+    let plugin_sub_json = path.join("plugin").join("plugin.json");
+    let plugin_sub_claude_json = path
+        .join("plugin")
+        .join(".claude-plugin")
+        .join("plugin.json");
+    let yaml_path = path.join("manifest.yaml");
+    let manifest_json = path.join("manifest.json");
+    let package_json = path.join("package.json");
+
+    let candidate = if claude_plugin_json.exists() {
+        Some(claude_plugin_json)
+    } else if json_path.exists() {
+        Some(json_path)
+    } else if plugin_sub_claude_json.exists() {
+        Some(plugin_sub_claude_json)
+    } else if plugin_sub_json.exists() {
+        Some(plugin_sub_json)
+    } else if manifest_json.exists() {
+        Some(manifest_json)
+    } else {
+        None
+    };
+
+    if let Some(p) = candidate {
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                let ver = v["version"].as_str().unwrap_or("").to_string();
+                let desc = v["description"].as_str().unwrap_or("").to_string();
+                if !ver.is_empty() || !desc.is_empty() {
+                    return (
+                        if ver.is_empty() {
+                            "0.0.0".to_string()
+                        } else {
+                            ver
+                        },
+                        desc,
+                    );
+                }
+            }
+        }
     }
 
-    marketplace_install(name).await?;
-    Ok(Some(latest.version.clone()))
+    if package_json.exists() {
+        if let Ok(content) = std::fs::read_to_string(&package_json) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                let ver = v["version"].as_str().unwrap_or("").to_string();
+                let desc = v["description"].as_str().unwrap_or("").to_string();
+                if !ver.is_empty() || !desc.is_empty() {
+                    return (
+                        if ver.is_empty() {
+                            "0.0.0".to_string()
+                        } else {
+                            ver
+                        },
+                        desc,
+                    );
+                }
+            }
+        }
+    }
+
+    if yaml_path.exists() {
+        let content = std::fs::read_to_string(&yaml_path).unwrap_or_default();
+        let version = extract_yaml_str(&content, "version").unwrap_or_else(|| "0.0.0".to_string());
+        let description = extract_yaml_str(&content, "description").unwrap_or_default();
+        return (version, description);
+    }
+
+    ("0.0.0".to_string(), String::new())
 }
 
 /// List all installed plugins.
@@ -222,29 +355,7 @@ pub fn list_installed() -> Vec<InstalledPlugin> {
                 return None;
             }
             let name = path.file_name()?.to_string_lossy().to_string();
-
-            let yaml_path = path.join("manifest.yaml");
-            let json_path = path.join("manifest.json");
-
-            let (version, description) = if yaml_path.exists() {
-                let content = std::fs::read_to_string(&yaml_path).unwrap_or_default();
-                let version =
-                    extract_yaml_str(&content, "version").unwrap_or_else(|| "0.0.0".to_string());
-                let description = extract_yaml_str(&content, "description").unwrap_or_default();
-                (version, description)
-            } else if json_path.exists() {
-                let content = std::fs::read_to_string(&json_path).unwrap_or_default();
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                    (
-                        v["version"].as_str().unwrap_or("0.0.0").to_string(),
-                        v["description"].as_str().unwrap_or("").to_string(),
-                    )
-                } else {
-                    ("0.0.0".to_string(), String::new())
-                }
-            } else {
-                ("0.0.0".to_string(), String::new())
-            };
+            let (version, description) = read_plugin_manifest_info(&path);
 
             Some(InstalledPlugin {
                 name,

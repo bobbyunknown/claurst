@@ -1129,16 +1129,23 @@ impl ModelRegistry {
 
     /// Return the best resolved context window in tokens for a model.
     pub fn resolve_context_window(&self, provider_id: &str, model_id: &str) -> u64 {
+        let lower_model = model_id.to_lowercase();
+        if lower_model.contains("gemini") || provider_id == "google" {
+            if let Some(entry) = self.resolve_reference(provider_id, model_id) {
+                if entry.info.context_window >= 1_000_000 {
+                    return entry.info.context_window as u64;
+                }
+            }
+            return 1_048_576;
+        }
+
         if let Some(entry) = self.resolve_reference(provider_id, model_id) {
             if entry.info.context_window > 0 {
                 return entry.info.context_window as u64;
             }
         }
 
-        let lower_model = model_id.to_lowercase();
-        if lower_model.contains("gemini") || provider_id == "google" {
-            1_048_576
-        } else if lower_model.contains("claude") || provider_id == "anthropic" {
+        if lower_model.contains("claude") || provider_id == "anthropic" {
             200_000
         } else if lower_model.contains("gpt-5") || lower_model.contains("codex") {
             400_000

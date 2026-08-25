@@ -602,8 +602,18 @@ pub mod client {
             config: &McpServerConfig,
             auth_token: Option<String>,
         ) -> anyhow::Result<Self> {
-            match config.server_type.as_str() {
-                "stdio" => Self::connect_stdio(config).await,
+            let server_type = if config.server_type.is_empty() || config.server_type == "local" {
+                if config.url.is_some() {
+                    "sse"
+                } else {
+                    "stdio"
+                }
+            } else {
+                config.server_type.as_str()
+            };
+
+            match server_type {
+                "stdio" | "local" => Self::connect_stdio(config).await,
                 "sse" => {
                     let backend = crate::rmcp_backend::RmcpClientBackend::connect_legacy_sse(
                         config, auth_token,
@@ -922,9 +932,20 @@ impl McpManager {
             // Expand env vars before using the config
             let expanded = expand_server_config(config);
 
-            match expanded.server_type.as_str() {
-                "stdio" | "sse" | "http" => {
-                    let auth_token = if matches!(expanded.server_type.as_str(), "sse" | "http") {
+            let server_type = if expanded.server_type.is_empty() || expanded.server_type == "local"
+            {
+                if expanded.url.is_some() {
+                    "sse"
+                } else {
+                    "stdio"
+                }
+            } else {
+                expanded.server_type.as_str()
+            };
+
+            match server_type {
+                "stdio" | "local" | "sse" | "http" => {
+                    let auth_token = if matches!(server_type, "sse" | "http") {
                         manager.load_token(&expanded.name).await
                     } else {
                         None
@@ -933,7 +954,7 @@ impl McpManager {
                         Ok(client) => {
                             info!(
                                 server = %expanded.name,
-                                transport = %expanded.server_type,
+                                transport = %server_type,
                                 tools = client.tools.len(),
                                 resources = client.resources.len(),
                                 "MCP server connected"
@@ -945,7 +966,7 @@ impl McpManager {
                         Err(e) => {
                             error!(
                                 server = %expanded.name,
-                                transport = %expanded.server_type,
+                                transport = %server_type,
                                 error = %e,
                                 "Failed to connect to MCP server"
                             );
@@ -1964,6 +1985,29 @@ mod notification_tests {
         assert!(
             rx.try_recv().is_err(),
             "RPC response must not be dispatched as a notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_all_normalizes_local_and_empty_transport() {
+        let server = claurst_core::config::McpServerConfig {
+            name: "test-local".to_string(),
+            command: Some("non_existent_binary_for_test".to_string()),
+            args: vec![],
+            env: Default::default(),
+            url: None,
+            server_type: "local".to_string(),
+            origin: Default::default(),
+        };
+
+        let mgr = McpManager::connect_all(&[server]).await;
+        // The failure should be a process spawn failure (executable not found), NOT an "unsupported transport" error.
+        assert_eq!(mgr.failed_servers.len(), 1);
+        let err_msg = &mgr.failed_servers[0].1;
+        assert!(
+            !err_msg.contains("unsupported transport"),
+            "Expected stdio spawn error, got unsupported transport: {}",
+            err_msg
         );
     }
 }

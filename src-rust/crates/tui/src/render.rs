@@ -1451,13 +1451,6 @@ fn append_turn_items(
     }
 
     let mut sections: Vec<(SectionContent, Option<usize>)> = Vec::new();
-    for (message_index, message) in &turn.assistant_messages {
-        let tagged = render_transcript_assistant_message_tagged(message, ctx);
-        if !tagged.is_empty() {
-            sections.push((SectionContent::Tagged(tagged), Some(*message_index)));
-        }
-    }
-
     for block in &turn.tool_blocks {
         let mut lines = Vec::new();
         render_tool_block_lines(&mut lines, block, frame_count);
@@ -1466,6 +1459,13 @@ fn append_turn_items(
                 SectionContent::Plain(lines),
                 Some(turn.primary_message_index()),
             ));
+        }
+    }
+
+    for (message_index, message) in &turn.assistant_messages {
+        let tagged = render_transcript_assistant_message_tagged(message, ctx);
+        if !tagged.is_empty() {
+            sections.push((SectionContent::Tagged(tagged), Some(*message_index)));
         }
     }
 
@@ -3108,7 +3108,7 @@ fn render_prompt_suggestions(frame: &mut Frame, app: &App, area: Rect) {
         .map(|s| s.text.len())
         .max()
         .unwrap_or(20);
-    let label_width = max_cmd_len.clamp(20, (area.width as usize).saturating_sub(25).max(20));
+    let label_width = max_cmd_len.clamp(10, (area.width as usize).saturating_sub(25).max(10));
 
     for (row, suggestion) in suggestions[start..end].iter().enumerate() {
         let is_selected = start + row == selected;
@@ -3142,15 +3142,12 @@ fn render_prompt_suggestions(frame: &mut Frame, app: &App, area: Rect) {
                     format!("{display_name:<width$}", width = label_width),
                     label_style,
                 ));
-                spans.push(Span::styled(
-                    " [cmd] ",
-                    Style::default().fg(Color::DarkGray),
-                ));
+                spans.push(Span::styled("   ", Style::default().fg(Color::DarkGray)));
                 if !suggestion.description.is_empty() {
                     spans.push(Span::styled(
                         truncate_text(
                             &suggestion.description,
-                            (area.width as usize).saturating_sub(label_width + 10),
+                            (area.width as usize).saturating_sub(label_width + 5),
                         ),
                         detail_style,
                     ));

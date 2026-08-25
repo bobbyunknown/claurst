@@ -119,11 +119,22 @@ fn extract_exports_from_command(command: &str) -> HashMap<String, String> {
 fn build_wrapper_script(command: &str, state: &ShellState, base_cwd: &PathBuf) -> String {
     let effective_cwd = state.cwd.as_ref().unwrap_or(base_cwd);
     let cwd_escaped: String = effective_cwd.to_string_lossy().replace('\'', "'\\''");
+    let claurst_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "claurst".to_string());
+    let claurst_exe_escaped = claurst_exe.replace('\'', "'\\''");
 
     format!(
         r#"set -e
 cd '{cwd}'
 set +e
+if ! command -v claude >/dev/null 2>&1; then
+    claude() {{
+        '{claurst_bin}' "$@"
+    }}
+    export -f claude 2>/dev/null || true
+fi
 {user_cmd}
 __CC_EXIT_CODE=$?
 echo '{sentinel}'
@@ -132,6 +143,7 @@ env | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' || true
 exit $__CC_EXIT_CODE
 "#,
         cwd = cwd_escaped,
+        claurst_bin = claurst_exe_escaped,
         user_cmd = command,
         sentinel = SHELL_STATE_SENTINEL,
     )

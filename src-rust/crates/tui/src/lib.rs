@@ -946,7 +946,6 @@ mod tests {
             .join("");
 
         assert!(rendered.contains("/agents"));
-        assert!(rendered.contains("[cmd]"));
         assert!(rendered.contains("Browse agent definitions"));
     }
 

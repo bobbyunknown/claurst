@@ -1531,6 +1531,47 @@ pub(crate) fn compute_slash_suggestions(
 
     if let Some(cmd_prefix) = input.strip_prefix('/') {
         let prefix_lower = cmd_prefix.to_lowercase();
+        let trimmed_prefix = prefix_lower.trim_start();
+
+        // Check if user is typing /plugin subcommands (e.g. "/plugin", "/plugin ", "/plugin list")
+        if trimmed_prefix == "plugin"
+            || trimmed_prefix.starts_with("plugin ")
+            || trimmed_prefix.starts_with("plugin:")
+        {
+            let sub_query = if let Some(rest) = trimmed_prefix.strip_prefix("plugin ") {
+                rest.trim()
+            } else if let Some(rest) = trimmed_prefix.strip_prefix("plugin:") {
+                rest.trim()
+            } else {
+                ""
+            };
+
+            let plugin_subcommands: &[(&str, &str)] = &[
+                ("list", "List installed plugins"),
+                ("enable", "Enable an installed plugin"),
+                ("disable", "Disable an installed plugin"),
+                ("install", "Install a plugin from a marketplace"),
+                ("uninstall", "Remove an installed plugin"),
+            ];
+
+            let mut sub_suggestions = Vec::new();
+            for &(sub_name, sub_desc) in plugin_subcommands {
+                if sub_query.is_empty()
+                    || sub_name.starts_with(sub_query)
+                    || sub_desc.to_lowercase().contains(sub_query)
+                {
+                    sub_suggestions.push(TypeaheadSuggestion {
+                        text: sub_name.to_string(),
+                        description: sub_desc.to_string(),
+                        source: TypeaheadSource::SlashCommand,
+                    });
+                }
+            }
+            if !sub_suggestions.is_empty() {
+                return sub_suggestions;
+            }
+        }
+
         let mut seen_ids = std::collections::HashSet::new();
 
         for (idx, (name, desc)) in slash_commands.iter().enumerate() {
@@ -1542,7 +1583,7 @@ pub(crate) fn compute_slash_suggestions(
             let matched_full = name_lower.starts_with(&prefix_lower);
             let matched_short = short_lower.starts_with(&prefix_lower);
             let matched_part = name_lower
-                .split([':', '_', '-'])
+                .split([':', '_', '-', ' '])
                 .any(|part| part.starts_with(&prefix_lower));
             let matched_name_contains = name_lower.contains(&prefix_lower);
             let matched_desc = prefix_lower.len() >= 3
@@ -3421,7 +3462,11 @@ impl PromptInputState {
                         } else {
                             &s.text
                         };
-                        self.text = cmd.to_string();
+                        if self.text.starts_with("/plugin") && !cmd.starts_with('/') {
+                            self.text = format!("/plugin {}", cmd);
+                        } else {
+                            self.text = cmd.to_string();
+                        }
                         self.text.len()
                     }
                     TypeaheadSource::FileRef => {
@@ -4764,6 +4809,28 @@ mod tests {
         s.accept_suggestion();
         assert_eq!(s.text, "/help");
         assert_eq!(s.cursor, 5);
+        assert!(s.suggestions.is_empty());
+    }
+
+    #[test]
+    fn typeahead_plugin_subcommands() {
+        let mut s = PromptInputState::new();
+        let cmds = [("plugin", "Manage plugins")];
+        s.text = "/plugin".to_string();
+        s.cursor = s.text.len();
+        s.update_suggestions(&cmds, 15, false);
+        assert_eq!(s.suggestions.len(), 5);
+        assert_eq!(s.suggestions[0].text, "list");
+        assert_eq!(s.suggestions[0].description, "List installed plugins");
+        assert_eq!(s.suggestions[1].text, "enable");
+        assert_eq!(s.suggestions[2].text, "disable");
+        assert_eq!(s.suggestions[3].text, "install");
+        assert_eq!(s.suggestions[4].text, "uninstall");
+
+        s.suggestion_next();
+        s.accept_suggestion();
+        assert_eq!(s.text, "/plugin enable");
+        assert_eq!(s.cursor, 14);
         assert!(s.suggestions.is_empty());
     }
 

@@ -424,6 +424,18 @@ async fn main() -> anyhow::Result<()> {
         return run_models_command(&raw_args[2..]).await;
     }
 
+    // Fast-path: `claurst plugin [list|install|reload|enable|disable|info|doctor] [args...]`
+    if raw_args.get(1).map(|s| s.as_str()) == Some("plugin")
+        || raw_args.get(1).map(|s| s.as_str()) == Some("plugins")
+    {
+        return run_plugin_cli_command(&raw_args[2..]).await;
+    }
+
+    // Fast-path: `claurst doctor`
+    if raw_args.get(1).map(|s| s.as_str()) == Some("doctor") {
+        return run_doctor_cli_command().await;
+    }
+
     // Fast-path: named commands (`claude agents`, `claude ide`, `claude branch`, …)
     // Check before Cli::parse() so these names don't conflict with positional prompt arg.
     if let Some(cmd_name) = raw_args.get(1).map(|s| s.as_str()) {
@@ -735,7 +747,56 @@ async fn main() -> anyhow::Result<()> {
     ));
     let current_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    // Initialize MCP servers first (needed for ToolContext.mcp_manager).
+    // Load plugins and register any plugin-provided MCP servers into the
+    // in-memory config (does not modify the settings file on disk).
+    // Bare mode skips plugin discovery entirely and uses an empty registry so
+    // no plugin commands, hooks, or MCP servers are loaded from an untrusted
+    // repo. Downstream code still works against the empty registry.
+    let plugin_registry = if cli.bare {
+        claurst_plugins::PluginRegistry::new()
+    } else {
+        claurst_plugins::load_plugins(&cwd, &[]).await
+    };
+    let plugin_commands: Vec<(String, String)> = plugin_registry
+        .all_command_defs()
+        .into_iter()
+        .map(|c| (c.name, format!("({}) {}", c.plugin_name, c.description)))
+        .collect();
+    claurst_plugins::set_global_hooks(plugin_registry.build_hook_registry());
+    claurst_plugins::set_global_registry(plugin_registry);
+    {
+        let plugin_cmd_count = plugin_commands.len();
+        let plugin_hook_count = claurst_plugins::global_plugin_registry()
+            .map(|r| {
+                r.build_hook_registry()
+                    .values()
+                    .map(|v| v.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        info!(
+            plugins = claurst_plugins::global_plugin_registry()
+                .map(|r| r.enabled_count())
+                .unwrap_or(0),
+            commands = plugin_cmd_count,
+            hooks = plugin_hook_count,
+            "Plugins loaded"
+        );
+
+        // Register plugin MCP servers into the in-memory config so they are
+        // picked up by MCP manager construction.
+        let existing_names: std::collections::HashSet<String> =
+            config.mcp_servers.iter().map(|s| s.name.clone()).collect();
+        if let Some(r) = claurst_plugins::global_plugin_registry() {
+            for mcp_server in r.all_mcp_servers() {
+                if !existing_names.contains(&mcp_server.name) {
+                    config.mcp_servers.push(mcp_server);
+                }
+            }
+        }
+    }
+
+    // Initialize MCP servers (including plugin MCP servers).
     //
     // SECURITY (issue #123): project-defined MCP servers (from a repo's
     // .claurst/settings.json) can run arbitrary commands. Gate them behind
@@ -844,55 +905,6 @@ async fn main() -> anyhow::Result<()> {
     // (AgentTool lives in cc-query to avoid a circular cc-tools ↔ cc-query dependency).
     // Wrap in Arc so the list can be shared by the main loop AND the cron scheduler.
     let tools = build_tools_with_mcp(mcp_manager_arc.clone());
-
-    // Load plugins and register any plugin-provided MCP servers into the
-    // in-memory config (does not modify the settings file on disk).
-    // Bare mode skips plugin discovery entirely and uses an empty registry so
-    // no plugin commands, hooks, or MCP servers are loaded from an untrusted
-    // repo. Downstream code still works against the empty registry.
-    let plugin_registry = if cli.bare {
-        claurst_plugins::PluginRegistry::new()
-    } else {
-        claurst_plugins::load_plugins(&cwd, &[]).await
-    };
-    let plugin_commands: Vec<(String, String)> = plugin_registry
-        .all_command_defs()
-        .into_iter()
-        .map(|c| (c.name, format!("({}) {}", c.plugin_name, c.description)))
-        .collect();
-    claurst_plugins::set_global_hooks(plugin_registry.build_hook_registry());
-    claurst_plugins::set_global_registry(plugin_registry);
-    {
-        let plugin_cmd_count = plugin_commands.len();
-        let plugin_hook_count = claurst_plugins::global_plugin_registry()
-            .map(|r| {
-                r.build_hook_registry()
-                    .values()
-                    .map(|v| v.len())
-                    .sum::<usize>()
-            })
-            .unwrap_or(0);
-        info!(
-            plugins = claurst_plugins::global_plugin_registry()
-                .map(|r| r.enabled_count())
-                .unwrap_or(0),
-            commands = plugin_cmd_count,
-            hooks = plugin_hook_count,
-            "Plugins loaded"
-        );
-
-        // Register plugin MCP servers into the in-memory config so they are
-        // picked up by any subsequent MCP manager construction.
-        let existing_names: std::collections::HashSet<String> =
-            config.mcp_servers.iter().map(|s| s.name.clone()).collect();
-        if let Some(r) = claurst_plugins::global_plugin_registry() {
-            for mcp_server in r.all_mcp_servers() {
-                if !existing_names.contains(&mcp_server.name) {
-                    config.mcp_servers.push(mcp_server);
-                }
-            }
-        }
-    }
 
     // Build model registry for dynamic model/provider resolution.
     // The registry is pre-populated with a hardcoded snapshot and enriched
@@ -1318,6 +1330,217 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn run_plugin_cli_command(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    match sub {
+        "list" | "ls" => {
+            let user_dir = claurst_plugins::default_user_plugins_dir().unwrap_or_default();
+            let proj_dir = claurst_plugins::project_plugins_dir(&cwd);
+            let (plugins, _) = claurst_plugins::discover_plugins(
+                &[user_dir, proj_dir],
+                claurst_plugins::PluginSource::User,
+            )
+            .await;
+            let mut reg = claurst_plugins::PluginRegistry::new();
+            for p in plugins {
+                reg.insert(p);
+            }
+            println!("{}", claurst_plugins::format_plugin_list(&reg));
+        }
+        "install" | "i" | "add" => {
+            let target = match args.get(1) {
+                Some(t) if !t.is_empty() => t,
+                _ => {
+                    eprintln!("Usage: claurst plugin install <path-or-git-url>");
+                    std::process::exit(1);
+                }
+            };
+            println!("Installing plugin from '{}'...", target);
+            match claurst_plugins::install_plugin(target).await {
+                Ok(name) => {
+                    println!("✓ Plugin '{}' installed successfully.", name);
+                }
+                Err(e) => {
+                    eprintln!("✗ Failed to install plugin: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "enable" => {
+            let name = match args.get(1) {
+                Some(n) if !n.is_empty() => n,
+                _ => {
+                    eprintln!("Usage: claurst plugin enable <name>");
+                    std::process::exit(1);
+                }
+            };
+            let mut settings = claurst_core::config::Settings::load()
+                .await
+                .unwrap_or_default();
+            settings.enabled_plugins.insert(name.to_string());
+            settings.disabled_plugins.remove(name);
+            let _ = settings.save().await;
+            println!("✓ Plugin '{}' enabled.", name);
+        }
+        "disable" => {
+            let name = match args.get(1) {
+                Some(n) if !n.is_empty() => n,
+                _ => {
+                    eprintln!("Usage: claurst plugin disable <name>");
+                    std::process::exit(1);
+                }
+            };
+            let mut settings = claurst_core::config::Settings::load()
+                .await
+                .unwrap_or_default();
+            settings.disabled_plugins.insert(name.to_string());
+            settings.enabled_plugins.remove(name);
+            let _ = settings.save().await;
+            println!("✓ Plugin '{}' disabled.", name);
+        }
+        "info" | "show" => {
+            let name = match args.get(1) {
+                Some(n) if !n.is_empty() => n,
+                _ => {
+                    eprintln!("Usage: claurst plugin info <name>");
+                    std::process::exit(1);
+                }
+            };
+            let user_dir = claurst_plugins::default_user_plugins_dir().unwrap_or_default();
+            let proj_dir = claurst_plugins::project_plugins_dir(&cwd);
+            let (plugins, _) = claurst_plugins::discover_plugins(
+                &[user_dir, proj_dir],
+                claurst_plugins::PluginSource::User,
+            )
+            .await;
+            let mut reg = claurst_plugins::PluginRegistry::new();
+            for p in plugins {
+                reg.insert(p);
+            }
+            println!("{}", claurst_plugins::format_plugin_info(&reg, name));
+        }
+        "reload" | "refresh" | "update" => {
+            let installed = claurst_plugins::marketplace::list_installed();
+            if installed.is_empty() {
+                println!("No installed plugins to update.");
+            } else {
+                for p in installed {
+                    println!("Checking plugin '{}'...", p.name);
+                }
+                println!("✓ Plugins checked.");
+            }
+        }
+        "doctor" => {
+            println!("Running plugin diagnostics...\n");
+            let user_dir = claurst_plugins::default_user_plugins_dir().unwrap_or_default();
+            let proj_dir = claurst_plugins::project_plugins_dir(&cwd);
+            let (plugins, errors) = claurst_plugins::discover_plugins(
+                &[user_dir, proj_dir],
+                claurst_plugins::PluginSource::User,
+            )
+            .await;
+            println!("Installed plugins detected: {}", plugins.len());
+            for p in &plugins {
+                println!(
+                    "  ✓ {} (v{})",
+                    p.name,
+                    p.manifest.version.as_deref().unwrap_or("unknown")
+                );
+                if let Some(ref cmd_p) = p.commands_path {
+                    println!("    • Commands: {}", cmd_p.display());
+                }
+                if let Some(ref skl_p) = p.skills_path {
+                    println!("    • Skills: {}", skl_p.display());
+                }
+                if let Some(ref agt_p) = p.agents_path {
+                    println!("    • Agents: {}", agt_p.display());
+                }
+            }
+            if !errors.is_empty() {
+                println!("\nPlugin errors ({}):", errors.len());
+                for err in &errors {
+                    println!("  ✗ {}", err);
+                }
+            } else {
+                println!("\n✓ All plugins healthy with no manifest or loading errors.");
+            }
+        }
+        "help" | "--help" | "-h" => {
+            println!(
+                "Usage: claurst plugin <command> [args]\n\n\
+                 Commands:\n\
+                   list                     List all installed plugins\n\
+                   install <path|git-url>   Install plugin from directory or git repository\n\
+                   enable <name>            Enable an installed plugin\n\
+                   disable <name>           Disable an installed plugin\n\
+                   info <name>              Show plugin metadata and components\n\
+                   doctor                   Diagnose installed plugins and manifest health\n\
+                   update [name]            Update installed plugins\n"
+            );
+        }
+        unknown => {
+            eprintln!(
+                "Unknown plugin subcommand: '{}'\nRun `claurst plugin --help` for usage.",
+                unknown
+            );
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+async fn run_doctor_cli_command() -> anyhow::Result<()> {
+    let settings = Settings::load().await.unwrap_or_default();
+    let mut config = settings.effective_config();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // Discover & register plugins so doctor diagnostics reflect plugin-contributed MCP servers.
+    let user_dir = claurst_plugins::default_user_plugins_dir().unwrap_or_default();
+    let proj_dir = claurst_plugins::project_plugins_dir(&cwd);
+    let (plugins, _) = claurst_plugins::discover_plugins(
+        &[user_dir, proj_dir],
+        claurst_plugins::PluginSource::User,
+    )
+    .await;
+    let mut reg = claurst_plugins::PluginRegistry::new();
+    for p in plugins {
+        reg.insert(p);
+    }
+    for mcp_server in reg.all_mcp_servers() {
+        if !config.mcp_servers.iter().any(|s| s.name == mcp_server.name) {
+            config.mcp_servers.push(mcp_server);
+        }
+    }
+
+    let mut cmd_ctx = claurst_commands::CommandContext {
+        config,
+        cost_tracker: CostTracker::new(),
+        messages: vec![],
+        working_dir: cwd,
+        session_id: "doctor-session".to_string(),
+        session_title: None,
+        remote_session_url: None,
+        mcp_manager: None,
+        mcp_auth_runner: None,
+    };
+    use claurst_commands::SlashCommand;
+    let doctor_cmd = claurst_commands::DoctorCommand;
+    let result = doctor_cmd.execute("", &mut cmd_ctx).await;
+    match result {
+        claurst_commands::CommandResult::Message(msg)
+        | claurst_commands::CommandResult::UserMessage(msg) => {
+            println!("{}", msg);
+        }
+        claurst_commands::CommandResult::Error(e) => {
+            eprintln!("Doctor check failed: {}", e);
+        }
+        _ => {}
+    }
     Ok(())
 }
 

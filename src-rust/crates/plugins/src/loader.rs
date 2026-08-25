@@ -8,7 +8,7 @@
 /// Each plugin directory must contain a `plugin.json` or `plugin.toml`
 /// manifest file.  A bare manifest file (no containing directory) is also
 /// accepted.
-use crate::manifest::{PluginHooksConfig, PluginManifest};
+use crate::manifest::{PluginHooksConfig, PluginManifest, PluginMcpServer};
 use crate::plugin::{LoadedPlugin, PluginError, PluginSource};
 use std::path::{Path, PathBuf};
 
@@ -83,12 +83,56 @@ pub fn try_load_from_path(
     source: PluginSource,
 ) -> Result<Option<LoadedPlugin>, PluginError> {
     let (plugin_dir, manifest_path) = if path.is_dir() {
-        // Look for manifest inside the directory.
+        // Look for manifest inside the directory:
+        // 1. .claude-plugin/plugin.json (official standard)
+        // 2. plugin.json (root manifest)
+        // 3. plugin/.claude-plugin/plugin.json or plugin/plugin.json (nested plugin structure)
+        // 4. .claude-plugin/marketplace.json or marketplace.json (redirects to source dir)
+        // 5. plugin.toml (root TOML manifest)
+        let claude_plugin_json = path.join(".claude-plugin").join("plugin.json");
         let json_path = path.join("plugin.json");
+        let plugin_sub_claude_json = path
+            .join("plugin")
+            .join(".claude-plugin")
+            .join("plugin.json");
+        let plugin_sub_json = path.join("plugin").join("plugin.json");
+        let claude_mkt_json = path.join(".claude-plugin").join("marketplace.json");
+        let root_mkt_json = path.join("marketplace.json");
         let toml_path = path.join("plugin.toml");
 
-        if json_path.exists() {
+        if claude_plugin_json.exists() {
+            (path.to_path_buf(), claude_plugin_json)
+        } else if json_path.exists() {
             (path.to_path_buf(), json_path)
+        } else if plugin_sub_claude_json.exists() {
+            (path.join("plugin"), plugin_sub_claude_json)
+        } else if plugin_sub_json.exists() {
+            (path.join("plugin"), plugin_sub_json)
+        } else if claude_mkt_json.exists() || root_mkt_json.exists() {
+            let mkt_file = if claude_mkt_json.exists() {
+                claude_mkt_json
+            } else {
+                root_mkt_json
+            };
+            if let Ok(content) = std::fs::read_to_string(&mkt_file) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(plugins) = val.get("plugins").and_then(|p| p.as_array()) {
+                        if let Some(first) = plugins.first() {
+                            if let Some(src) = first.get("source").and_then(|s| s.as_str()) {
+                                let sub = path.join(src.trim_start_matches("./"));
+                                if sub.is_dir() {
+                                    if let Ok(Some(loaded)) =
+                                        try_load_from_path(&sub, source.clone())
+                                    {
+                                        return Ok(Some(loaded));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (path.to_path_buf(), mkt_file)
         } else if toml_path.exists() {
             (path.to_path_buf(), toml_path)
         } else {
@@ -98,9 +142,15 @@ pub fn try_load_from_path(
     } else if path.is_file() {
         // Accept a bare manifest file.
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "plugin.json" || name == "plugin.toml" {
-            let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            (parent, path.to_path_buf())
+        if name == "plugin.json" || name == "plugin.toml" || name == "marketplace.json" {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let plugin_dir =
+                if parent.file_name().and_then(|n| n.to_str()) == Some(".claude-plugin") {
+                    parent.parent().unwrap_or(parent).to_path_buf()
+                } else {
+                    parent.to_path_buf()
+                };
+            (plugin_dir, path.to_path_buf())
         } else {
             return Ok(None);
         }
@@ -108,13 +158,27 @@ pub fn try_load_from_path(
         return Ok(None);
     };
 
-    let manifest = load_manifest(&manifest_path)?;
+    let mut manifest = load_manifest(&manifest_path)?;
+    if manifest.name.trim().is_empty() {
+        manifest.name = plugin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin")
+            .to_string();
+    }
 
     // Resolve sub-paths.
     let commands_path = {
         let p = plugin_dir.join("commands");
         if p.is_dir() {
             Some(p)
+        } else if let Some(first_cmd) = manifest.commands.first() {
+            let p = plugin_dir.join(first_cmd.trim_end_matches('/'));
+            if p.is_dir() || p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -123,6 +187,13 @@ pub fn try_load_from_path(
         let p = plugin_dir.join("agents");
         if p.is_dir() {
             Some(p)
+        } else if let Some(first_agt) = manifest.agents.first() {
+            let p = plugin_dir.join(first_agt.trim_end_matches('/'));
+            if p.is_dir() || p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -131,6 +202,13 @@ pub fn try_load_from_path(
         let p = plugin_dir.join("skills");
         if p.is_dir() {
             Some(p)
+        } else if let Some(first_skl) = manifest.skills.first() {
+            let p = plugin_dir.join(first_skl.trim_end_matches('/'));
+            if p.is_dir() {
+                Some(p)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -139,13 +217,23 @@ pub fn try_load_from_path(
         let p = plugin_dir.join("output-styles");
         if p.is_dir() {
             Some(p)
+        } else if let Some(first_os) = manifest.output_styles.first() {
+            let p = plugin_dir.join(first_os.trim_end_matches('/'));
+            if p.is_dir() || p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
         } else {
             None
         }
     };
 
-    // Load hooks config (hooks/hooks.json takes priority over inline manifest field).
+    // Load hooks config (hooks/hooks.json or inline manifest field).
     let hooks_config = load_hooks_config(&plugin_dir, &manifest);
+
+    // Load MCP servers if not already populated.
+    load_plugin_mcp_servers(&plugin_dir, &mut manifest);
 
     let plugin_name = manifest.name.clone();
     let plugin_source_id = format!("{}@{}", plugin_name, source.label());
@@ -163,6 +251,145 @@ pub fn try_load_from_path(
         output_styles_path,
         hooks_config,
     }))
+}
+
+pub fn load_plugin_mcp_servers(plugin_dir: &Path, manifest: &mut PluginManifest) {
+    if !manifest.mcp_servers.is_empty() {
+        return;
+    }
+
+    let candidates = [
+        ".mcp.copilot.json",
+        ".mcp.json",
+        "mcp.json",
+        ".claude/mcp.json",
+    ];
+
+    for filename in &candidates {
+        let p = plugin_dir.join(filename);
+        if p.exists() {
+            if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(servers) = parse_mcp_servers_json(&val, plugin_dir) {
+                        manifest.mcp_servers = servers;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_mcp_servers_json(
+    val: &serde_json::Value,
+    plugin_dir: &Path,
+) -> Option<Vec<PluginMcpServer>> {
+    let servers_obj = if let Some(mcp) = val.get("mcpServers") {
+        mcp
+    } else {
+        val
+    };
+
+    let plugin_root = plugin_dir.to_string_lossy().to_string();
+
+    let normalize_srv = |mut srv: PluginMcpServer| -> PluginMcpServer {
+        if srv.server_type.is_empty() || srv.server_type == "local" {
+            srv.server_type = if srv.url.is_some() {
+                "sse".to_string()
+            } else {
+                "stdio".to_string()
+            };
+        }
+        if let Some(cmd) = srv.command.as_mut() {
+            *cmd = expand_plugin_var(cmd, &plugin_root);
+        }
+        for arg in srv.args.iter_mut() {
+            *arg = expand_plugin_var(arg, &plugin_root);
+        }
+        if let Some(url) = srv.url.as_mut() {
+            *url = expand_plugin_var(url, &plugin_root);
+        }
+
+        // Set standard Claude Code plugin root environment variables
+        srv.env
+            .entry("CLAUDE_PLUGIN_ROOT".to_string())
+            .or_insert_with(|| plugin_root.clone());
+        srv.env
+            .entry("COPILOT_PLUGIN_ROOT".to_string())
+            .or_insert_with(|| plugin_root.clone());
+        srv.env
+            .entry("PLUGIN_ROOT".to_string())
+            .or_insert_with(|| plugin_root.clone());
+
+        for v in srv.env.values_mut() {
+            *v = expand_plugin_var(v, &plugin_root);
+        }
+        srv
+    };
+
+    if let Some(obj) = servers_obj.as_object() {
+        let mut result = Vec::new();
+        for (name, srv_val) in obj {
+            let mut srv_val_clone = srv_val.clone();
+            if let Some(o) = srv_val_clone.as_object_mut() {
+                o.entry("name".to_string())
+                    .or_insert_with(|| serde_json::Value::String(name.clone()));
+            }
+            match serde_json::from_value::<PluginMcpServer>(srv_val_clone) {
+                Ok(mut srv) => {
+                    if srv.name.is_empty() {
+                        srv.name = name.clone();
+                    }
+                    result.push(normalize_srv(srv));
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to parse plugin MCP server '{}': {}", name, e);
+                }
+            }
+        }
+        if !result.is_empty() {
+            return Some(result);
+        }
+    } else if let Some(arr) = servers_obj.as_array() {
+        let mut result = Vec::new();
+        for srv_val in arr {
+            if let Ok(srv) = serde_json::from_value::<PluginMcpServer>(srv_val.clone()) {
+                result.push(normalize_srv(srv));
+            }
+        }
+        if !result.is_empty() {
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn expand_plugin_var(s: &str, plugin_root: &str) -> String {
+    let substituted = s
+        .replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
+        .replace("${COPILOT_PLUGIN_ROOT}", plugin_root)
+        .replace("${PLUGIN_ROOT}", plugin_root)
+        .replace("$CLAUDE_PLUGIN_ROOT", plugin_root)
+        .replace("$COPILOT_PLUGIN_ROOT", plugin_root)
+        .replace("$PLUGIN_ROOT", plugin_root);
+    expand_env_fallback(&substituted)
+}
+
+fn expand_env_fallback(v: &str) -> String {
+    if v.starts_with("${") && v.ends_with('}') {
+        let inner = &v[2..v.len() - 1];
+        if let Some((var_name, fallback)) = inner.split_once(":-") {
+            if let Ok(val) = std::env::var(var_name) {
+                if !val.is_empty() {
+                    return val;
+                }
+            }
+            return fallback.to_string();
+        } else if let Ok(val) = std::env::var(inner) {
+            return val;
+        }
+    }
+    v.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -198,28 +425,42 @@ fn load_manifest(path: &Path) -> Result<PluginManifest, PluginError> {
 /// Load hooks for a plugin.
 ///
 /// Priority:
-/// 1. `hooks/hooks.json` inside the plugin directory
-/// 2. Inline `hooks` field in the manifest
+/// 1. Manifest string path to hooks file (e.g. `hooks/hooks.copilot.json`)
+/// 2. `hooks/hooks.json` or `hooks/hooks.copilot.json` in plugin dir
+/// 3. Inline `hooks` object in the manifest
 pub fn load_hooks_config(
     plugin_dir: &Path,
     manifest: &PluginManifest,
 ) -> Option<PluginHooksConfig> {
-    // 1. File-based hooks.
-    let hooks_file = plugin_dir.join("hooks").join("hooks.json");
-    if hooks_file.exists() {
-        if let Ok(bytes) = std::fs::read(&hooks_file) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(config) = crate::hooks::parse_hooks_value(&value) {
-                    return Some(config);
+    // 1. Manifest path reference
+    if let Some(ref inline) = manifest.hooks {
+        if let Some(path_str) = inline.as_str() {
+            let custom_file = plugin_dir.join(path_str);
+            if custom_file.exists() {
+                if let Ok(bytes) = std::fs::read(&custom_file) {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(config) = crate::hooks::parse_hooks_value(&value) {
+                            return Some(config);
+                        }
+                    }
                 }
             }
+        } else if let Some(config) = crate::hooks::parse_hooks_value(inline) {
+            return Some(config);
         }
     }
 
-    // 2. Inline hooks in manifest.
-    if let Some(ref inline) = manifest.hooks {
-        if let Some(config) = crate::hooks::parse_hooks_value(inline) {
-            return Some(config);
+    // 2. Standard hooks filenames in hooks/
+    for filename in &["hooks.json", "hooks.copilot.json", "hooks.claude.json"] {
+        let hooks_file = plugin_dir.join("hooks").join(filename);
+        if hooks_file.exists() {
+            if let Ok(bytes) = std::fs::read(&hooks_file) {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(config) = crate::hooks::parse_hooks_value(&value) {
+                        return Some(config);
+                    }
+                }
+            }
         }
     }
 
@@ -371,4 +612,41 @@ fn extract_description_from_markdown_file(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_mcp_servers_json_object_map() {
+        let json_str = r#"{
+            "mcpServers": {
+                "agentmemory": {
+                    "type": "local",
+                    "command": "npx",
+                    "args": ["-y", "@agentmemory/mcp"],
+                    "env": {
+                        "AGENTMEMORY_URL": "${AGENTMEMORY_URL:-http://localhost:3111}"
+                    }
+                }
+            }
+        }"#;
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let servers = parse_mcp_servers_json(&val, Path::new("/tmp/test-plugin")).unwrap();
+        assert_eq!(servers.len(), 1);
+        let srv = &servers[0];
+        assert_eq!(srv.name, "agentmemory");
+        assert_eq!(srv.command, Some("npx".to_string()));
+        assert_eq!(srv.args, vec!["-y", "@agentmemory/mcp"]);
+        assert_eq!(srv.server_type, "stdio");
+        assert_eq!(
+            srv.env.get("AGENTMEMORY_URL"),
+            Some(&"http://localhost:3111".to_string())
+        );
+        assert_eq!(
+            srv.env.get("CLAUDE_PLUGIN_ROOT"),
+            Some(&"/tmp/test-plugin".to_string())
+        );
+    }
 }

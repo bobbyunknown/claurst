@@ -376,7 +376,11 @@ fn render_server_list(state: &McpViewState, area: Rect, buf: &mut Buffer) {
         .servers
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.transport == "stdio")
+        .filter(|(_, s)| {
+            s.transport == "stdio"
+                || s.transport == "local"
+                || (s.transport != "sse" && s.transport != "http")
+        })
         .collect();
     let sse: Vec<_> = state
         .servers
@@ -909,5 +913,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(terminal.backend().buffer().content(), before.content());
+    }
+
+    #[test]
+    fn mcp_view_renders_local_and_stdio_servers_in_left_pane() {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut state = McpViewState::new();
+        let mut server = make_server("agentmemory", McpViewStatus::Connected, None);
+        server.transport = "local".to_string();
+        state.open(vec![server]);
+
+        terminal
+            .draw(|frame| {
+                render_mcp_view(&state, frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let content: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert!(content.contains("agentmemory"));
     }
 }
