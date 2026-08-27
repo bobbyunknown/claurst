@@ -45,6 +45,7 @@ pub struct SessionBrowserState {
     pub mode: SessionBrowserMode,
     /// Input buffer used while in `Rename` mode.
     pub rename_input: String,
+    pub loading: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -60,21 +61,34 @@ impl SessionBrowserState {
             sessions: Vec::new(),
             mode: SessionBrowserMode::Browse,
             rename_input: String::new(),
+            loading: false,
         }
     }
 
     /// Open the browser with the provided session list.
     pub fn open(&mut self, sessions: Vec<SessionEntry>) {
+        let is_empty = sessions.is_empty();
         self.sessions = sessions;
         self.selected_idx = 0;
         self.mode = SessionBrowserMode::Browse;
         self.rename_input.clear();
+        self.loading = is_empty;
         self.visible = true;
+    }
+
+    /// Update sessions from background loader.
+    pub fn set_sessions(&mut self, sessions: Vec<SessionEntry>) {
+        self.sessions = sessions;
+        self.loading = false;
+        if self.selected_idx >= self.sessions.len() {
+            self.selected_idx = 0;
+        }
     }
 
     /// Close the browser entirely.
     pub fn close(&mut self) {
         self.visible = false;
+        self.loading = false;
         self.mode = SessionBrowserMode::Browse;
         self.rename_input.clear();
     }
@@ -190,13 +204,25 @@ fn truncate_display(s: &str, max_width: usize) -> String {
         return "…".to_string();
     }
     let mut out = String::new();
+    let mut current_width = 0;
     for ch in s.chars() {
-        if out.width() + ch.len_utf8() + 1 > max_width {
+        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if current_width + ch_w + 1 > max_width {
             break;
         }
         out.push(ch);
+        current_width += ch_w;
     }
     format!("{}…", out)
+}
+
+fn pad_right(s: &str, target_width: usize) -> String {
+    let w = s.width();
+    if w >= target_width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(target_width - w))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -237,52 +263,72 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
     let mut lines: Vec<Line> = Vec::new();
 
     // --- Session list -----------------------------------------------------
-    if state.sessions.is_empty() {
+    if state.loading {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "  Loading sessions...",
+            Style::default().fg(Color::DarkGray),
+        )]));
+    } else if state.sessions.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
             "  No sessions found.",
             Style::default().fg(Color::DarkGray),
         )]));
     } else {
-        // Column widths (approximate):
-        //   title: ~40 chars  |  date: ~14 chars  |  msgs: 5  |  cost: 9
-        let date_w: usize = 14;
-        let msgs_w: usize = 5;
-        let cost_w: usize = 9;
-        let fixed = date_w + msgs_w + cost_w + 6; // separators & padding
+        // Column widths:
+        //   prefix: 2 chars | title: flexible | date: 12 chars | msgs: 4 chars | cost: 8 chars
+        //   separators: 3 x 2 spaces = 6 chars
+        let date_w: usize = 12;
+        let msgs_w: usize = 4;
+        let cost_w: usize = 8;
+        let fixed = 2 + date_w + 2 + msgs_w + 2 + cost_w + 2;
         let title_w = inner_w.saturating_sub(fixed).max(10);
 
         // Header row
-        lines.push(Line::from(vec![Span::styled(
-            format!(
-                "  {:<title_w$}  {:<date_w$}  {:>msgs_w$}  {:>cost_w$}",
-                "Title",
-                "Last Updated",
-                "Msgs",
-                "Cost",
-                title_w = title_w,
-                date_w = date_w,
-                msgs_w = msgs_w,
-                cost_w = cost_w
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                pad_right("Title", title_w),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::UNDERLINED),
             ),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::UNDERLINED),
-        )]));
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                pad_right("Last Updated", date_w),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                format!("{:>msgs_w$}", "Msgs", msgs_w = msgs_w),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                format!("{:>cost_w$}", "Cost", cost_w = cost_w),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+        ]));
         lines.push(Line::from(""));
 
         for (i, session) in state.sessions.iter().enumerate() {
             let is_selected = i == state.selected_idx;
 
-            let title_cell = truncate_display(&session.title, title_w);
-            let date_cell = truncate_display(&session.last_updated, date_w);
+            let title_cell = pad_right(&truncate_display(&session.title, title_w), title_w);
+            let date_cell = pad_right(&truncate_display(&session.last_updated, date_w), date_w);
             let msgs_cell = format!("{:>msgs_w$}", session.message_count, msgs_w = msgs_w);
             let cost_cell = format!("{:>cost_w$}", fmt_cost(session.cost_usd), cost_w = cost_w);
 
             let row_bg = if is_selected {
                 Color::Rgb(40, 60, 80)
             } else {
-                // transparent — ratatui uses reset/default for "no background"
                 Color::Reset
             };
 
@@ -305,15 +351,9 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
 
             lines.push(Line::from(vec![
                 Span::styled("  ", prefix_style),
-                Span::styled(
-                    format!("{:<title_w$}", title_cell, title_w = title_w),
-                    title_style,
-                ),
+                Span::styled(title_cell, title_style),
                 Span::styled("  ", meta_style),
-                Span::styled(
-                    format!("{:<date_w$}", date_cell, date_w = date_w),
-                    meta_style,
-                ),
+                Span::styled(date_cell, meta_style),
                 Span::styled("  ", meta_style),
                 Span::styled(msgs_cell, meta_style),
                 Span::styled("  ", meta_style),

@@ -2389,12 +2389,14 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             .split(status_area);
 
         let left_line = if app.has_credentials {
-            let (provider, model_short) =
-                if let Some((provider, model)) = app.model_name.split_once('/') {
-                    (provider.to_string(), model.to_string())
-                } else {
-                    ("local".to_string(), app.model_name.clone())
-                };
+            let active_prov = app.config.provider.as_deref().unwrap_or("anthropic");
+            let provider_prefix = format!("{}/", active_prov);
+            let model_short = app
+                .model_name
+                .strip_prefix(&provider_prefix)
+                .unwrap_or(app.model_name.as_str())
+                .to_string();
+            let provider = active_prov.to_string();
             let mut spans = vec![
                 Span::styled(
                     format!(" {} ", agent_mode.to_uppercase()),

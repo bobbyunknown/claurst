@@ -253,8 +253,49 @@ pub fn try_load_from_path(
     }))
 }
 
+fn normalize_plugin_mcp_server(mut srv: PluginMcpServer, plugin_root: &str) -> PluginMcpServer {
+    if srv.server_type.is_empty() || srv.server_type == "local" {
+        srv.server_type = if srv.url.is_some() {
+            "sse".to_string()
+        } else {
+            "stdio".to_string()
+        };
+    }
+    if let Some(cmd) = srv.command.as_mut() {
+        *cmd = expand_plugin_var(cmd, plugin_root);
+    }
+    for arg in srv.args.iter_mut() {
+        *arg = expand_plugin_var(arg, plugin_root);
+    }
+    if let Some(url) = srv.url.as_mut() {
+        *url = expand_plugin_var(url, plugin_root);
+    }
+
+    // Set standard Claude Code plugin root environment variables
+    srv.env
+        .entry("CLAUDE_PLUGIN_ROOT".to_string())
+        .or_insert_with(|| plugin_root.to_string());
+    srv.env
+        .entry("COPILOT_PLUGIN_ROOT".to_string())
+        .or_insert_with(|| plugin_root.to_string());
+    srv.env
+        .entry("PLUGIN_ROOT".to_string())
+        .or_insert_with(|| plugin_root.to_string());
+
+    for v in srv.env.values_mut() {
+        *v = expand_plugin_var(v, plugin_root);
+    }
+    srv
+}
+
 pub fn load_plugin_mcp_servers(plugin_dir: &Path, manifest: &mut PluginManifest) {
+    let plugin_root = plugin_dir.to_string_lossy().to_string();
     if !manifest.mcp_servers.is_empty() {
+        manifest.mcp_servers = manifest
+            .mcp_servers
+            .drain(..)
+            .map(|srv| normalize_plugin_mcp_server(srv, &plugin_root))
+            .collect();
         return;
     }
 
@@ -292,41 +333,6 @@ fn parse_mcp_servers_json(
 
     let plugin_root = plugin_dir.to_string_lossy().to_string();
 
-    let normalize_srv = |mut srv: PluginMcpServer| -> PluginMcpServer {
-        if srv.server_type.is_empty() || srv.server_type == "local" {
-            srv.server_type = if srv.url.is_some() {
-                "sse".to_string()
-            } else {
-                "stdio".to_string()
-            };
-        }
-        if let Some(cmd) = srv.command.as_mut() {
-            *cmd = expand_plugin_var(cmd, &plugin_root);
-        }
-        for arg in srv.args.iter_mut() {
-            *arg = expand_plugin_var(arg, &plugin_root);
-        }
-        if let Some(url) = srv.url.as_mut() {
-            *url = expand_plugin_var(url, &plugin_root);
-        }
-
-        // Set standard Claude Code plugin root environment variables
-        srv.env
-            .entry("CLAUDE_PLUGIN_ROOT".to_string())
-            .or_insert_with(|| plugin_root.clone());
-        srv.env
-            .entry("COPILOT_PLUGIN_ROOT".to_string())
-            .or_insert_with(|| plugin_root.clone());
-        srv.env
-            .entry("PLUGIN_ROOT".to_string())
-            .or_insert_with(|| plugin_root.clone());
-
-        for v in srv.env.values_mut() {
-            *v = expand_plugin_var(v, &plugin_root);
-        }
-        srv
-    };
-
     if let Some(obj) = servers_obj.as_object() {
         let mut result = Vec::new();
         for (name, srv_val) in obj {
@@ -340,7 +346,7 @@ fn parse_mcp_servers_json(
                     if srv.name.is_empty() {
                         srv.name = name.clone();
                     }
-                    result.push(normalize_srv(srv));
+                    result.push(normalize_plugin_mcp_server(srv, &plugin_root));
                 }
                 Err(e) => {
                     tracing::warn!("Failed to parse plugin MCP server '{}': {}", name, e);
@@ -354,7 +360,7 @@ fn parse_mcp_servers_json(
         let mut result = Vec::new();
         for srv_val in arr {
             if let Ok(srv) = serde_json::from_value::<PluginMcpServer>(srv_val.clone()) {
-                result.push(normalize_srv(srv));
+                result.push(normalize_plugin_mcp_server(srv, &plugin_root));
             }
         }
         if !result.is_empty() {
@@ -647,6 +653,42 @@ mod tests {
         assert_eq!(
             srv.env.get("CLAUDE_PLUGIN_ROOT"),
             Some(&"/tmp/test-plugin".to_string())
+        );
+    }
+
+    #[test]
+    fn test_load_plugin_mcp_servers_inline_manifest() {
+        let manifest_json = r#"{
+            "name": "context-mode",
+            "version": "1.0.0",
+            "mcpServers": {
+                "context-mode": {
+                    "command": "node",
+                    "args": ["${CLAUDE_PLUGIN_ROOT}/start.mjs"]
+                }
+            }
+        }"#;
+        let mut manifest = PluginManifest::from_json(manifest_json.as_bytes()).unwrap();
+        assert_eq!(manifest.mcp_servers.len(), 1);
+        assert_eq!(
+            manifest.mcp_servers[0].args,
+            vec!["${CLAUDE_PLUGIN_ROOT}/start.mjs"]
+        );
+
+        load_plugin_mcp_servers(
+            Path::new("/home/user/.claurst/plugins/context-mode"),
+            &mut manifest,
+        );
+        assert_eq!(manifest.mcp_servers.len(), 1);
+        let srv = &manifest.mcp_servers[0];
+        assert_eq!(srv.name, "context-mode");
+        assert_eq!(
+            srv.args,
+            vec!["/home/user/.claurst/plugins/context-mode/start.mjs"]
+        );
+        assert_eq!(
+            srv.env.get("CLAUDE_PLUGIN_ROOT"),
+            Some(&"/home/user/.claurst/plugins/context-mode".to_string())
         );
     }
 }

@@ -2793,8 +2793,16 @@ async fn run_interactive(
                             // Handles: config changes, session ops, file I/O, OAuth, etc.
                             // Always runs — some commands need BOTH (e.g. /clear clears
                             // app state via TUI AND the messages vec via CLI).
-                            cmd_ctx.messages = messages.clone();
-                            let cli_result = execute_command(&input, &mut cmd_ctx).await;
+                            let skip_cli = handled_by_tui
+                                && matches!(cmd_name.as_str(), "resume" | "session")
+                                && cmd_args.is_empty();
+
+                            let cli_result = if skip_cli {
+                                None
+                            } else {
+                                cmd_ctx.messages = messages.clone();
+                                execute_command(&input, &mut cmd_ctx).await
+                            };
                             // Start optimistically true; set false for Silent/None below.
                             let mut handled_by_cli = cli_result.is_some();
 
@@ -3180,6 +3188,8 @@ async fn run_interactive(
                                 {
                                     current_effort = Some(level);
                                     app.effort_level = level;
+                                    app.config.effort_level = Some(level);
+                                    app.persist_provider_and_model();
                                     app.status_message = Some(format!(
                                         "Effort: {} {}",
                                         app.effort_level.symbol(),
@@ -3615,6 +3625,13 @@ async fn run_interactive(
                             // Paste into API key input dialog
                             for ch in data.chars() {
                                 app.key_input_dialog.insert_char(ch);
+                            }
+                        } else if app.custom_provider_dialog.visible {
+                            // Paste into custom provider dialog
+                            app.custom_provider_dialog.insert_str(&data);
+                        } else if app.free_mode_dialog.visible {
+                            for ch in data.chars() {
+                                app.free_mode_dialog.insert_char(ch);
                             }
                         } else {
                             // Paste into the main prompt through the shared path
@@ -4159,6 +4176,11 @@ async fn run_interactive(
                     // empty because that can mean authentication failed. Local
                     // discovery reports failures separately, so empty means no
                     // models are loaded.
+                    if !entries.is_empty() {
+                        app.cached_provider_models
+                            .insert(provider.clone(), entries.clone());
+                    }
+
                     if provider == "anthropic" {
                         if !entries.is_empty() {
                             app.model_picker.set_models(entries);
@@ -4201,6 +4223,75 @@ async fn run_interactive(
             }
         }
 
+        // Drain background session-list results (non-blocking).
+        if let Some(ref mut rx) = app.session_list_rx {
+            match rx.try_recv() {
+                Ok(entries) => {
+                    app.session_browser.set_sessions(entries);
+                    app.session_list_rx = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    app.session_browser.loading = false;
+                    app.session_list_rx = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Drain background recent-sessions results into the welcome screen.
+        if let Some(ref mut rx) = app.recent_sessions_rx {
+            match rx.try_recv() {
+                Ok(sessions) => {
+                    app.recent_sessions = sessions;
+                    app.recent_sessions_rx = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    app.recent_sessions_rx = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Drain voice transcription events (non-blocking).
+        {
+            use claurst_core::voice::VoiceEvent;
+            let mut events = Vec::new();
+            if let Some(ref mut rx) = app.voice_event_rx {
+                while let Ok(ev) = rx.try_recv() {
+                    events.push(ev);
+                }
+            }
+            for ev in events {
+                match ev {
+                    VoiceEvent::RecordingStarted => {
+                        app.voice_recording = true;
+                        app.status_message =
+                            Some("Recording\u{2026} (Alt+V or Esc to stop)".to_string());
+                    }
+                    VoiceEvent::RecordingStopped => {
+                        app.voice_recording = false;
+                        app.status_message = Some("Transcribing\u{2026}".to_string());
+                    }
+                    VoiceEvent::TranscriptReady(text) => {
+                        if !text.is_empty() {
+                            if !app.prompt_input.text.is_empty()
+                                && !app.prompt_input.text.ends_with(' ')
+                            {
+                                app.prompt_input.paste(" ");
+                            }
+                            app.prompt_input.paste(&text);
+                            app.refresh_prompt_input();
+                        }
+                        app.status_message = None;
+                    }
+                    VoiceEvent::Error(err) => {
+                        app.voice_recording = false;
+                        app.status_message = Some(format!("Voice error: {}", err));
+                    }
+                }
+            }
+        }
+
         // Spawn async provider model-list fetch when requested.
         if app.model_picker_fetch_pending {
             app.model_picker_fetch_pending = false;
@@ -4222,87 +4313,160 @@ async fn run_interactive(
             } else {
                 Vec::new()
             };
-            if let Some(ref registry) = app.provider_registry {
-                let pid = claurst_core::ProviderId::new(&provider_id_str);
-                if let Some(provider) = registry.get(&pid) {
-                    let provider = provider.clone();
-                    // Layer user metadata overrides (issue #309) onto the
-                    // live-discovered list too, so self-hosted / openai-compatible
-                    // endpoints show the corrected context window in the picker.
-                    let overrides = app.config.model_overrides.clone();
-                    let provider_key = provider_id_str.clone();
-                    let (tx, rx) = tokio::sync::mpsc::channel(1);
-                    app.model_fetch_rx = Some(rx);
-                    app.model_picker.loading_models = true;
-                    tokio::spawn(async move {
-                        // Effective context window for a discovered model:
-                        // the user override wins, else the discovered value.
-                        let ctx_for = |id: &str, discovered: u32| -> u32 {
-                            overrides
-                                .get(&format!("{}/{}", provider_key, id))
-                                .and_then(|o| o.context_window)
-                                .unwrap_or(discovered)
-                        };
-                        let name_for = |id: &str, discovered: &str| -> String {
-                            overrides
-                                .get(&format!("{}/{}", provider_key, id))
-                                .and_then(|o| o.name.clone())
-                                .unwrap_or_else(|| discovered.to_string())
-                        };
-                        match provider.discover_models().await {
-                            Ok(models) => {
-                                let entries: Vec<claurst_tui::model_picker::ModelEntry> =
-                                    if is_anthropic && !models.is_empty() {
-                                        let by_id: std::collections::HashMap<
-                                            String,
-                                            claurst_tui::model_picker::ModelEntry,
-                                        > = anthropic_catalog
-                                            .into_iter()
-                                            .map(|e| (e.id.clone(), e))
-                                            .collect();
-                                        models
-                                            .into_iter()
-                                            .map(|m| {
-                                                let id = m.id.to_string();
-                                                by_id.get(&id).cloned().unwrap_or_else(|| {
-                                                    claurst_tui::model_picker::ModelEntry {
-                                                        id: id.clone(),
-                                                        display_name: name_for(&id, &m.name),
-                                                        description:
-                                                            claurst_tui::model_picker::format_context_window(
-                                                                ctx_for(&id, m.context_window),
-                                                            ),
-                                                        is_current: false,
-                                                    }
-                                                })
-                                            })
-                                            .collect()
-                                    } else {
-                                        models
-                                            .into_iter()
-                                            .map(|m| {
-                                                let id = m.id.to_string();
+            let provider_opt = app
+                .provider_registry
+                .as_ref()
+                .and_then(|r| {
+                    r.get(&claurst_core::ProviderId::new(&provider_id_str))
+                        .cloned()
+                })
+                .or_else(|| claurst_api::runtime_provider_for(&provider_id_str));
+
+            if let Some(provider) = provider_opt {
+                // Layer user metadata overrides (issue #309) onto the
+                // live-discovered list too, so self-hosted / openai-compatible
+                // endpoints show the corrected context window in the picker.
+                let overrides = app.config.model_overrides.clone();
+                let provider_key = provider_id_str.clone();
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                app.model_fetch_rx = Some(rx);
+                app.model_picker.loading_models = true;
+                tokio::spawn(async move {
+                    // Effective context window for a discovered model:
+                    // the user override wins, else the discovered value.
+                    let ctx_for = |id: &str, discovered: u32| -> u32 {
+                        overrides
+                            .get(&format!("{}/{}", provider_key, id))
+                            .and_then(|o| o.context_window)
+                            .unwrap_or(discovered)
+                    };
+                    let name_for = |id: &str, discovered: &str| -> String {
+                        overrides
+                            .get(&format!("{}/{}", provider_key, id))
+                            .and_then(|o| o.name.clone())
+                            .unwrap_or_else(|| discovered.to_string())
+                    };
+                    match provider.discover_models().await {
+                        Ok(models) => {
+                            let entries: Vec<claurst_tui::model_picker::ModelEntry> =
+                                if is_anthropic && !models.is_empty() {
+                                    let by_id: std::collections::HashMap<
+                                        String,
+                                        claurst_tui::model_picker::ModelEntry,
+                                    > = anthropic_catalog
+                                        .into_iter()
+                                        .map(|e| (e.id.clone(), e))
+                                        .collect();
+                                    models
+                                        .into_iter()
+                                        .map(|m| {
+                                            let id = m.id.to_string();
+                                            by_id.get(&id).cloned().unwrap_or_else(|| {
                                                 claurst_tui::model_picker::ModelEntry {
+                                                    id: id.clone(),
                                                     display_name: name_for(&id, &m.name),
                                                     description:
                                                         claurst_tui::model_picker::format_context_window(
                                                             ctx_for(&id, m.context_window),
                                                         ),
-                                                    id,
                                                     is_current: false,
+                                                    provider: provider_key.clone(),
                                                 }
                                             })
-                                            .collect()
-                                    };
-                                let _ = tx.send(Ok(entries)).await;
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Err(())).await;
-                            }
+                                        })
+                                        .collect()
+                                } else {
+                                    models
+                                        .into_iter()
+                                        .map(|m| {
+                                            let id = m.id.to_string();
+                                            claurst_tui::model_picker::ModelEntry {
+                                                display_name: name_for(&id, &m.name),
+                                                description:
+                                                    claurst_tui::model_picker::format_context_window(
+                                                        ctx_for(&id, m.context_window),
+                                                    ),
+                                                id,
+                                                is_current: false,
+                                                provider: provider_key.clone(),
+                                            }
+                                        })
+                                        .collect()
+                                };
+                            let _ = tx.send(Ok(entries)).await;
                         }
-                    });
-                }
+                        Err(e) => {
+                            tracing::warn!("Failed to discover models for {}: {}", provider_key, e);
+                            let _ = tx.send(Err(())).await;
+                        }
+                    }
+                });
+            } else {
+                app.model_picker.loading_models = false;
             }
+        }
+
+        // Spawn async session-list load when requested (/session, /resume).
+        if app.session_list_pending {
+            app.session_list_pending = false;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            app.session_list_rx = Some(rx);
+            tokio::spawn(async move {
+                let sessions = claurst_core::history::list_sessions().await;
+                let entries: Vec<claurst_tui::session_browser::SessionEntry> = sessions
+                    .into_iter()
+                    .map(|s| {
+                        let age = chrono::Utc::now().signed_duration_since(s.updated_at);
+                        let last_updated = if age.num_minutes() < 1 {
+                            "just now".to_string()
+                        } else if age.num_hours() < 1 {
+                            format!("{}m ago", age.num_minutes())
+                        } else if age.num_hours() < 24 {
+                            format!("{}h ago", age.num_hours())
+                        } else {
+                            format!("{}d ago", age.num_days())
+                        };
+                        let first_prompt = s
+                            .messages
+                            .iter()
+                            .find(|m| m.role == claurst_core::types::Role::User)
+                            .and_then(|m| m.get_text())
+                            .map(|t| t.to_string());
+                        let title = claurst_tui::app::recent_session_label(s.title, first_prompt);
+                        claurst_tui::session_browser::SessionEntry {
+                            id: s.id,
+                            title,
+                            last_updated,
+                            message_count: s.messages.len(),
+                            cost_usd: s.total_cost,
+                        }
+                    })
+                    .collect();
+                let _ = tx.send(entries).await;
+            });
+        }
+
+        // Spawn the one-shot recent-sessions load when requested (startup).
+        if app.recent_sessions_pending {
+            app.recent_sessions_pending = false;
+            let root = app.project_root();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            app.recent_sessions_rx = Some(rx);
+            tokio::spawn(async move {
+                const MAX_RECENT: usize = 5;
+                let summaries = claurst_core::session_storage::list_sessions(&root)
+                    .await
+                    .unwrap_or_default();
+                let recent: Vec<claurst_tui::app::RecentSession> = summaries
+                    .into_iter()
+                    .take(MAX_RECENT)
+                    .map(|s| claurst_tui::app::RecentSession {
+                        label: claurst_tui::app::recent_session_label(s.title, s.last_prompt),
+                        mtime: s.mtime,
+                    })
+                    .collect();
+                let _ = tx.send(recent).await;
+            });
         }
 
         // Refresh task list if the overlay is visible.

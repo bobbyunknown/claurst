@@ -443,8 +443,13 @@ impl OpenAiCompatProvider {
             Some(cap) => request.max_tokens.min(cap),
             None => request.max_tokens,
         };
+        let provider_prefix = format!("{}/", self.id);
+        let model_id = request
+            .model
+            .strip_prefix(&provider_prefix)
+            .unwrap_or(&request.model);
         let mut body = json!({
-            "model": request.model,
+            "model": model_id,
             "max_tokens": max_tokens,
             "messages": messages,
             "stream": false,
@@ -520,8 +525,13 @@ impl OpenAiCompatProvider {
             Some(cap) => request.max_tokens.min(cap),
             None => request.max_tokens,
         };
+        let provider_prefix = format!("{}/", self.id);
+        let model_id = request
+            .model
+            .strip_prefix(&provider_prefix)
+            .unwrap_or(&request.model);
         let mut body = json!({
-            "model": request.model,
+            "model": model_id,
             "max_tokens": max_tokens,
             "messages": messages,
             "stream": true,
@@ -1023,9 +1033,14 @@ impl LlmProvider for OpenAiCompatProvider {
             body: Some(text),
         })?;
 
-        let data = match json.get("data").and_then(|d| d.as_array()) {
-            Some(d) => d,
-            None => return Ok(vec![]),
+        let data: Vec<&Value> = if let Some(d) = json.get("data").and_then(|d| d.as_array()) {
+            d.iter().collect()
+        } else if let Some(d) = json.get("models").and_then(|d| d.as_array()) {
+            d.iter().collect()
+        } else if let Some(d) = json.as_array() {
+            d.iter().collect()
+        } else {
+            vec![]
         };
 
         let provider_id = self.id.clone();
@@ -1033,7 +1048,14 @@ impl LlmProvider for OpenAiCompatProvider {
         let models: Vec<ModelInfo> = data
             .iter()
             .filter_map(|m| {
-                let id = m.get("id").and_then(|v| v.as_str())?;
+                let id = match m {
+                    Value::String(s) => s.as_str(),
+                    Value::Object(_) => m
+                        .get("id")
+                        .or_else(|| m.get("name"))
+                        .and_then(|v| v.as_str())?,
+                    _ => return None,
+                };
                 let display_name = m
                     .get("display_name")
                     .or_else(|| m.get("name"))

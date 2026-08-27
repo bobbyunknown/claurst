@@ -224,6 +224,8 @@ pub struct ModelEntry {
     pub description: String,
     /// Whether this is the currently active model.
     pub is_current: bool,
+    /// The provider ID this model belongs to (e.g. "anthropic", "omniroute", "openai").
+    pub provider: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -231,12 +233,29 @@ pub struct ModelEntry {
 // ---------------------------------------------------------------------------
 
 /// Helper to build a `ModelEntry` with `is_current = false`.
-fn model_entry(id: &str, name: &str, desc: &str) -> ModelEntry {
+pub fn model_entry(id: &str, name: &str, desc: &str) -> ModelEntry {
+    let provider = if let Some((p, _)) = id.split_once('/') {
+        p.to_string()
+    } else {
+        String::new()
+    };
     ModelEntry {
         id: id.to_string(),
         display_name: name.to_string(),
         description: desc.to_string(),
         is_current: false,
+        provider,
+    }
+}
+
+/// Helper to build a `ModelEntry` with explicit provider.
+pub fn model_entry_with_provider(id: &str, name: &str, desc: &str, provider: &str) -> ModelEntry {
+    ModelEntry {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        description: desc.to_string(),
+        is_current: false,
+        provider: provider.to_string(),
     }
 }
 
@@ -279,11 +298,13 @@ pub fn models_for_provider_from_registry(
     if entries.is_empty() {
         // Truly unknown provider — keep the picker non-empty so /model still
         // works against e.g. self-hosted endpoints.
-        return vec![model_entry(
-            "default",
-            "Default model",
-            "no catalog entry for this provider",
-        )];
+        return vec![ModelEntry {
+            id: "default".to_string(),
+            display_name: "Default model".to_string(),
+            description: "no catalog entry for this provider".to_string(),
+            is_current: false,
+            provider: provider_id.to_string(),
+        }];
     }
 
     // Sort: most recently released first, then alphabetical by id.
@@ -310,6 +331,7 @@ pub fn models_for_provider_from_registry(
                 display_name: e.info.name.clone(),
                 description: cost_str,
                 is_current: false,
+                provider: provider_id.to_string(),
             }
         })
         .collect()
@@ -453,6 +475,7 @@ fn codex_provider_models(registry: &claurst_api::ModelRegistry) -> Vec<ModelEntr
                     format_context_window(ctx)
                 ),
                 is_current: false,
+                provider: "codex".to_string(),
             }
         })
         .collect()
@@ -475,6 +498,7 @@ fn codex_fallback_models() -> Vec<ModelEntry> {
                     format_context_window(ctx)
                 ),
                 is_current: false,
+                provider: "codex".to_string(),
             }
         })
         .collect()
@@ -489,6 +513,7 @@ fn free_provider_models() -> Vec<ModelEntry> {
         display_name: "Auto (round-robin across configured providers)".to_string(),
         description: "stacks every free-tier key you've added · $0.00 per M".to_string(),
         is_current: false,
+        provider: "free".to_string(),
     }];
 
     for upstream in claurst_api::FREE_CATALOG {
@@ -497,6 +522,7 @@ fn free_provider_models() -> Vec<ModelEntry> {
             display_name: format!("{} \u{2014} {}", upstream.title, upstream.default_model),
             description: format!("{} · $0.00 per M", upstream.note),
             is_current: false,
+            provider: "free".to_string(),
         });
     }
 
@@ -508,6 +534,8 @@ pub struct ModelPickerState {
     pub visible: bool,
     pub selected_idx: usize,
     pub models: Vec<ModelEntry>,
+    pub providers: Vec<String>,
+    pub selected_provider_idx: usize,
     pub title: String,
     /// Live filter typed by the user.
     pub filter: String,
@@ -529,19 +557,13 @@ pub struct ModelPickerState {
 
 impl ModelPickerState {
     /// Create a new picker (not yet visible).
-    ///
-    /// The model list starts empty; it is populated purely from the
-    /// models.dev-backed [`ModelRegistry`](claurst_api::ModelRegistry) via
-    /// [`set_models`](Self::set_models) (see
-    /// `models_for_provider_from_registry`) each time the picker opens for a
-    /// provider. There is deliberately no hardcoded fallback list — a hardcoded
-    /// Claude list previously clobbered the registry and hid newly-shipped
-    /// models (#228).
     pub fn new() -> Self {
         Self {
             visible: false,
             selected_idx: 0,
             models: Vec::new(),
+            providers: vec!["all".to_string()],
+            selected_provider_idx: 0,
             title: "Select model".to_string(),
             filter: String::new(),
             effort_level: EffortLevel::Medium,
@@ -553,10 +575,6 @@ impl ModelPickerState {
     }
 
     /// Open the overlay.
-    ///
-    /// `current_model` is highlighted as active; `current_effort` and
-    /// `fast_mode` are carried over from app state so the user sees the live
-    /// values.
     pub fn open(&mut self, current_model: &str) {
         self.open_with_state(current_model, EffortLevel::Medium, false);
     }
@@ -576,7 +594,11 @@ impl ModelPickerState {
         for m in &mut self.models {
             m.is_current = m.id == current_model;
         }
-        self.selected_idx = self.models.iter().position(|m| m.is_current).unwrap_or(0);
+        self.selected_idx = self
+            .filtered_models()
+            .iter()
+            .position(|m| m.is_current)
+            .unwrap_or(0);
         self.title = title.into();
         self.filter.clear();
         self.effort_level = effort;
@@ -593,6 +615,85 @@ impl ModelPickerState {
 
     pub fn is_selected_fast_mode_model(&self, model_id: &str) -> bool {
         self.fast_mode_model.as_deref() == Some(model_id)
+    }
+
+    /// Update available provider list in the sidebar tabs.
+    pub fn set_providers(&mut self, mut providers: Vec<String>) {
+        if providers.is_empty() {
+            providers = vec!["all".to_string()];
+        }
+        if !providers.iter().any(|p| p == "all") {
+            providers.insert(0, "all".to_string());
+        }
+        self.providers = providers;
+        if self.selected_provider_idx >= self.providers.len() {
+            self.selected_provider_idx = 0;
+        }
+    }
+
+    /// Set currently active provider tab by name.
+    pub fn set_selected_provider(&mut self, provider: &str) {
+        if let Some(pos) = self
+            .providers
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(provider))
+        {
+            self.selected_provider_idx = pos;
+            self.selected_idx = 0;
+        }
+    }
+
+    /// Get current active provider name from the selected tab.
+    pub fn current_provider(&self) -> &str {
+        self.providers
+            .get(self.selected_provider_idx)
+            .map(|s| s.as_str())
+            .unwrap_or("all")
+    }
+
+    /// Move to next provider tab (Tab / Right key).
+    pub fn select_next_provider(&mut self) {
+        if !self.providers.is_empty() {
+            self.selected_provider_idx = (self.selected_provider_idx + 1) % self.providers.len();
+            self.selected_idx = 0;
+        }
+    }
+
+    /// Move to previous provider tab (BackTab / Left key).
+    pub fn select_prev_provider(&mut self) {
+        if !self.providers.is_empty() {
+            if self.selected_provider_idx == 0 {
+                self.selected_provider_idx = self.providers.len().saturating_sub(1);
+            } else {
+                self.selected_provider_idx -= 1;
+            }
+            self.selected_idx = 0;
+        }
+    }
+
+    /// Switch provider tab by index (1..9 key shortcut).
+    pub fn select_provider_by_index(&mut self, idx: usize) {
+        if idx < self.providers.len() {
+            self.selected_provider_idx = idx;
+            self.selected_idx = 0;
+        }
+    }
+
+    /// Find the provider associated with a model ID.
+    pub fn selected_model_provider(&self, model_id: &str) -> Option<String> {
+        self.models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| {
+                if !m.provider.is_empty() {
+                    m.provider.clone()
+                } else if let Some((p, _)) = m.id.split_once('/') {
+                    p.to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .filter(|p| !p.is_empty())
     }
 
     /// Move selection up one row (wraps to last if at top).
@@ -626,9 +727,7 @@ impl ModelPickerState {
         self.selected_idx = count.saturating_sub(1);
     }
 
-    /// The reasoning-effort ladder of the currently highlighted model (ascending,
-    /// no ultracode). Empty when nothing is highlighted or the model is
-    /// non-reasoning.
+    /// The reasoning-effort ladder of the currently highlighted model.
     fn selected_ladder(&self) -> Vec<EffortLevel> {
         let filtered = self.filtered_models();
         match filtered.get(self.selected_idx) {
@@ -649,9 +748,7 @@ impl ModelPickerState {
         self.effort_level = cycle_ladder(&ladder, self.effort_level, -1);
     }
 
-    /// Returns the effective effort for the currently highlighted model, clamped
-    /// onto its variants ladder; `None` if the model exposes no selectable effort
-    /// (a single-tier or non-reasoning model).
+    /// Returns the effective effort for the currently highlighted model.
     pub fn effective_effort(&self) -> Option<EffortLevel> {
         let ladder = self.selected_ladder();
         if ladder.len() > 1 {
@@ -662,12 +759,6 @@ impl ModelPickerState {
     }
 
     /// Confirm the current selection.
-    ///
-    /// Returns `(model_id, effort)` where `effort` is `None` for models that
-    /// do not support extended thinking.  Closes the picker.
-    ///
-    /// Returns the selected model; the caller is responsible for persisting it
-    /// in the correct provider-aware format.
     pub fn confirm(&mut self) -> Option<(String, Option<EffortLevel>)> {
         let filtered = self.filtered_models();
         let custom = self.filter.trim();
@@ -687,8 +778,6 @@ impl ModelPickerState {
         } else {
             None
         };
-        // If user chose a model other than the fast-mode model while fast mode is
-        // active, the caller should turn off fast mode (mirrors TS behaviour).
         self.close();
         Some((id, effort))
     }
@@ -705,31 +794,41 @@ impl ModelPickerState {
         self.selected_idx = 0;
     }
 
-    /// Return models that match the current filter (case-insensitive).
+    /// Return models that match the current provider tab and search filter.
     pub fn filtered_models(&self) -> Vec<&ModelEntry> {
-        if self.filter.is_empty() {
-            return self.models.iter().collect();
-        }
+        let active_prov = self.current_provider();
         let needle = self.filter.to_lowercase();
         self.models
             .iter()
             .filter(|m| {
+                if active_prov != "all" {
+                    let prov = if !m.provider.is_empty() {
+                        m.provider.as_str()
+                    } else if let Some((p, _)) = m.id.split_once('/') {
+                        p
+                    } else {
+                        "anthropic"
+                    };
+                    if !prov.eq_ignore_ascii_case(active_prov) {
+                        return false;
+                    }
+                }
+                if needle.is_empty() {
+                    return true;
+                }
                 m.id.to_lowercase().contains(needle.as_str())
                     || m.display_name.to_lowercase().contains(needle.as_str())
                     || m.description.to_lowercase().contains(needle.as_str())
+                    || m.provider.to_lowercase().contains(needle.as_str())
             })
             .collect()
     }
 
     /// Replace the model list with dynamically loaded entries.
-    ///
-    /// Called by the app event loop when the background fetch completes.
-    /// Resets `loading_models` and sets `models_loaded`.
     pub fn set_models(&mut self, entries: Vec<ModelEntry>) {
         self.models = entries;
         self.loading_models = false;
         self.models_loaded = true;
-        // Keep selected_idx in bounds.
         let count = self.filtered_models().len();
         if count > 0 && self.selected_idx >= count {
             self.selected_idx = count - 1;
@@ -737,37 +836,26 @@ impl ModelPickerState {
     }
 
     /// Additively merge live-discovered entries into the existing list.
-    ///
-    /// Mirrors opencode's github-copilot `models.ts` merge (by id / api.id;
-    /// models.ts:229-255): the catalog projection already loaded into the picker
-    /// is authoritative — its richer cost/context/reasoning metadata is kept for
-    /// every id present in both — and only live models whose id isn't already
-    /// present are appended. A non-empty live result also clears the synthetic
-    /// "no catalog entry" placeholder that [`models_for_provider_from_registry`]
-    /// emits for providers with no catalog rows (e.g. self-hosted endpoints).
-    ///
-    /// Unlike copilot's merge this does **not** prune catalog ids missing from
-    /// the endpoint — the overlay is purely additive, so a stale catalog row is
-    /// preferred over dropping a model the user may still have access to.
     pub fn merge_models(&mut self, entries: Vec<ModelEntry>) {
         if entries.is_empty() {
             self.loading_models = false;
             return;
         }
-        // A real list supersedes the synthetic "no catalog" placeholder.
         self.models
             .retain(|m| !(m.id == "default" && m.display_name == "Default model"));
 
-        let existing: std::collections::HashSet<String> =
-            self.models.iter().map(|m| m.id.clone()).collect();
+        let existing: std::collections::HashSet<(String, String)> = self
+            .models
+            .iter()
+            .map(|m| (m.id.clone(), m.provider.clone()))
+            .collect();
         for e in entries {
-            if !existing.contains(&e.id) {
+            if !existing.contains(&(e.id.clone(), e.provider.clone())) {
                 self.models.push(e);
             }
         }
         self.loading_models = false;
         self.models_loaded = true;
-        // Keep selected_idx in bounds.
         let count = self.filtered_models().len();
         if count > 0 && self.selected_idx >= count {
             self.selected_idx = count - 1;
@@ -785,14 +873,7 @@ impl Default for ModelPickerState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Render the model picker overlay directly into `buf`.
-///
-/// Draws a centred modal (≈70 wide × ≈22 tall) with:
-/// - Fast-mode notice when fast mode is active
-/// - A filter line when the user is typing
-/// - A scrollable list of models with effort indicator for supporting models
-/// - Selection highlight on the focused row
-/// - Bottom hint bar with ←/→ keys for effort adjustment
+/// Render the model picker overlay directly into `buf` using a 2-column card layout.
 pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffer) {
     if !state.visible {
         return;
@@ -801,13 +882,13 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
     use ratatui::prelude::Stylize;
     use ratatui::widgets::Widget;
 
-    let _pink = Color::Rgb(233, 30, 99);
-    let dim = Color::Rgb(90, 90, 90);
+    let dim = Color::Rgb(100, 100, 110);
     let dialog_bg = CLAURST_PANEL_BG;
+    let card_bg = Color::Rgb(22, 22, 28);
     let highlight_bg = Color::Rgb(233, 30, 99);
     let highlight_fg = Color::White;
 
-    // ── Dark overlay ──
+    // ── Dark overlay backdrop ──
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -818,13 +899,12 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
     }
 
     // ── Dialog size ──
-    let width = 65u16.min(area.width.saturating_sub(6));
-    let max_height = (area.height as f32 * 0.75) as u16;
-    let filtered = state.filtered_models();
-    let content_h = (filtered.len() as u16 + 6).min(max_height).max(8);
-    let dialog_area = centered_rect(width, content_h, area);
+    let width = 86u16.min(area.width.saturating_sub(4));
+    let max_height = (area.height as f32 * 0.85) as u16;
+    let height = 22u16.min(max_height).max(14);
+    let dialog_area = centered_rect(width, height, area);
 
-    // ── Fill dialog bg (no border) ──
+    // ── Fill dialog background ──
     for y in dialog_area.y..dialog_area.y + dialog_area.height {
         for x in dialog_area.x..dialog_area.x + dialog_area.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -885,7 +965,7 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
     header_lines.push(Line::from(""));
     header_lines.push(modal_search_line(
         &state.filter,
-        "Search",
+        "Search models...",
         dim,
         Color::White,
     ));
@@ -897,7 +977,84 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
         return;
     }
 
-    // ── Model items ──
+    // ── 2-Column Split: Left Provider Card + Right Models List ──
+    let left_w = 22u16.min(body_area.width / 3).max(16);
+    let left_area = Rect {
+        x: body_area.x,
+        y: body_area.y,
+        width: left_w,
+        height: body_area.height,
+    };
+    let right_x = body_area.x + left_w + 1;
+    let right_w = body_area.width.saturating_sub(left_w + 1);
+    let right_area = Rect {
+        x: right_x,
+        y: body_area.y,
+        width: right_w,
+        height: body_area.height,
+    };
+
+    // Fill left card background
+    for y in left_area.y..left_area.y + left_area.height {
+        for x in left_area.x..left_area.x + left_area.width {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_char(' ');
+                cell.set_bg(card_bg);
+            }
+        }
+    }
+
+    // Render left provider tabs
+    let mut prov_lines: Vec<Line> = Vec::new();
+    prov_lines.push(Line::from(vec![Span::styled(
+        " PROVIDERS",
+        Style::default().fg(dim).add_modifier(Modifier::BOLD),
+    )]));
+    prov_lines.push(Line::from(""));
+
+    for (idx, prov) in state.providers.iter().enumerate() {
+        let is_active = idx == state.selected_provider_idx;
+        let label = if prov == "all" {
+            "All".to_string()
+        } else {
+            prov.clone()
+        };
+        let num_str = if idx < 9 {
+            format!("[{}] ", idx + 1)
+        } else {
+            "    ".to_string()
+        };
+
+        if is_active {
+            prov_lines.push(Line::from(vec![
+                Span::styled(
+                    " ▸ ",
+                    Style::default()
+                        .fg(Color::Rgb(233, 30, 99))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(num_str, Style::default().fg(Color::Rgb(233, 30, 99))),
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else {
+            prov_lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(num_str, Style::default().fg(dim)),
+                Span::styled(label, Style::default().fg(Color::Rgb(180, 180, 190))),
+            ]));
+        }
+    }
+
+    let left_para = Paragraph::new(prov_lines).bg(card_bg);
+    left_para.render(left_area, buf);
+
+    // ── Right Panel: Models List ──
+    let filtered = state.filtered_models();
     let mut lines: Vec<Line> = Vec::new();
     let mut selected_line_idx: u16 = 0;
 
@@ -918,13 +1075,9 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
         )]));
     }
 
-    if !lines.is_empty() {
-        lines.push(Line::from(""));
-    }
-
     if filtered.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            " No results found",
+            " No models found for this provider",
             Style::default().fg(dim),
         )]));
         if !state.filter.trim().is_empty() {
@@ -965,8 +1118,20 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
                 Style::default().fg(fg).bg(bg),
             ));
 
-            // Effort indicator — show the effort clamped onto this model's
-            // variants ladder so it never displays a tier the model can't do.
+            if state.current_provider() == "all" && !model.provider.is_empty() {
+                spans.push(Span::styled(
+                    format!(" [{}]", model.provider),
+                    Style::default()
+                        .fg(if is_selected {
+                            Color::Rgb(220, 220, 240)
+                        } else {
+                            dim
+                        })
+                        .bg(bg),
+                ));
+            }
+
+            // Effort indicator
             if supports_effort && is_selected {
                 let shown = state.effective_effort().unwrap_or(state.effort_level);
                 spans.push(Span::styled(
@@ -978,7 +1143,7 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
             // Description
             if !model.description.is_empty() {
                 let desc_fg = if is_selected {
-                    Color::Rgb(200, 200, 200)
+                    Color::Rgb(220, 220, 220)
                 } else {
                     dim
                 };
@@ -991,7 +1156,7 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
             // Pad for full-width highlight
             if is_selected {
                 let text_len: usize = spans.iter().map(|s| s.content.len()).sum();
-                let pad = inner.width.saturating_sub(text_len as u16) as usize;
+                let pad = right_area.width.saturating_sub(text_len as u16) as usize;
                 if pad > 0 {
                     spans.push(Span::styled(
                         " ".repeat(pad),
@@ -1006,7 +1171,7 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
 
     // ── Scroll ──
     let total_lines = lines.len() as u16;
-    let visible = body_area.height;
+    let visible = right_area.height;
     let scroll_y = if total_lines <= visible {
         0u16
     } else if selected_line_idx + 3 >= visible {
@@ -1016,23 +1181,29 @@ pub fn render_model_picker(state: &ModelPickerState, area: Rect, buf: &mut Buffe
     };
 
     let para = Paragraph::new(lines).bg(dialog_bg).scroll((scroll_y, 0));
+    para.render(right_area, buf);
 
-    para.render(body_area, buf);
-
+    // ── Footer ──
     let mut footer_spans = vec![
         Span::styled(" enter", Style::default().fg(dim)),
-        Span::styled(" select", Style::default().fg(dim)),
+        Span::styled(" select", Style::default().fg(Color::White)),
+        Span::raw("  "),
+        Span::styled("tab / \u{2190}\u{2192}", Style::default().fg(dim)),
+        Span::styled(" provider", Style::default().fg(Color::White)),
+        Span::raw("  "),
+        Span::styled("1-9", Style::default().fg(dim)),
+        Span::styled(" tab", Style::default().fg(Color::White)),
     ];
     if let Some(model) = filtered.get(state.selected_idx) {
         if model_supports_effort(&model.id) {
             footer_spans.push(Span::raw("  "));
             footer_spans.push(Span::styled("\u{2190}/\u{2192}", Style::default().fg(dim)));
-            footer_spans.push(Span::styled(" effort", Style::default().fg(dim)));
+            footer_spans.push(Span::styled(" effort", Style::default().fg(Color::White)));
         }
     }
     footer_spans.push(Span::raw("  "));
     footer_spans.push(Span::styled(
-        " /connect",
+        "/connect",
         Style::default().fg(Color::Rgb(233, 30, 99)),
     ));
     footer_spans.push(Span::styled(" providers", Style::default().fg(dim)));
@@ -1060,18 +1231,21 @@ mod tests {
                 display_name: "Claude Opus 4.6".to_string(),
                 description: "200K context".to_string(),
                 is_current: false,
+                provider: "anthropic".to_string(),
             },
             ModelEntry {
                 id: "claude-sonnet-4-6".to_string(),
                 display_name: "Claude Sonnet 4.6".to_string(),
                 description: "200K context".to_string(),
                 is_current: false,
+                provider: "anthropic".to_string(),
             },
             ModelEntry {
                 id: "claude-haiku-4-5".to_string(),
                 display_name: "Claude Haiku 4.5".to_string(),
                 description: "200K context".to_string(),
                 is_current: false,
+                provider: "anthropic".to_string(),
             },
         ]
     }
@@ -1578,6 +1752,7 @@ mod tests {
                 display_name: "LIVE OVERWRITE".to_string(),
                 description: "live desc".to_string(),
                 is_current: false,
+                provider: "anthropic".to_string(),
             },
             // A brand-new live id absent from the catalog — must be appended.
             ModelEntry {
@@ -1585,6 +1760,7 @@ mod tests {
                 display_name: "GPT-5.5 (live)".to_string(),
                 description: "live only".to_string(),
                 is_current: false,
+                provider: "openai".to_string(),
             },
         ];
         p.merge_models(live);
@@ -1644,6 +1820,7 @@ mod tests {
             display_name: "Llama 3.3".to_string(),
             description: "local".to_string(),
             is_current: false,
+            provider: "ollama".to_string(),
         }]);
         assert!(
             !p.models.iter().any(|m| m.id == "default"),

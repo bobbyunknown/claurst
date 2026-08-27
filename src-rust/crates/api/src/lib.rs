@@ -82,7 +82,7 @@ pub use transform::MessageTransformer;
 pub use protocol::{LineStreamDecoder, OpenAiChatDecoder};
 
 // Phase 1C re-exports — provider registry.
-pub use registry::ProviderRegistry;
+pub use registry::{runtime_provider_for, ProviderRegistry};
 
 // Phase 1D re-exports — concrete provider adapters.
 pub use providers::AnthropicProvider;

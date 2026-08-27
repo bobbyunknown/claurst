@@ -1106,6 +1106,14 @@ pub mod config {
         /// Active provider ID (default: "anthropic")
         #[serde(default)]
         pub provider: Option<String>,
+        /// Default / active reasoning effort level (e.g. "low", "medium", "high", "max").
+        #[serde(
+            default,
+            rename = "effortLevel",
+            alias = "effort_level",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub effort_level: Option<crate::effort::EffortLevel>,
         /// Per-provider configurations
         #[serde(default)]
         pub provider_configs: HashMap<String, ProviderConfig>,
@@ -1324,10 +1332,10 @@ pub mod config {
         #[serde(default, rename = "lastSeenVersion")]
         pub last_seen_version: Option<String>,
         /// Active model ID at the settings level (e.g. "bobby-gateway/ag/gemini-3.7-flash-high").
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing)]
         pub model: Option<String>,
         /// Active provider ID at the settings level (e.g. "anthropic", "openai", "bobby-gateway").
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing)]
         pub provider: Option<String>,
         /// Per-provider configurations stored in settings.json.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -2127,6 +2135,7 @@ pub mod config {
                 },
                 hooks: merge_map(base.config.hooks, over.config.hooks),
                 provider: over.config.provider.or(base.config.provider),
+                effort_level: over.config.effort_level.or(base.config.effort_level),
                 provider_configs: merge_map(
                     base.config.provider_configs,
                     over.config.provider_configs,

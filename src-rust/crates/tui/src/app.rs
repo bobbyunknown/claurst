@@ -1156,7 +1156,7 @@ pub fn recent_session_label(title: Option<String>, last_prompt: Option<String>) 
     let pick = |s: String| -> Option<String> {
         // First non-empty line, trimmed.
         let line = s.lines().find(|l| !l.trim().is_empty())?.trim();
-        if line.is_empty() {
+        if line.is_empty() || line == "(untitled)" {
             return None;
         }
         let truncated: String = line.chars().take(MAX_LABEL).collect();
@@ -1418,6 +1418,9 @@ pub struct App {
     /// Model registry populated from models.dev — single source of truth for
     /// all provider models shown in the `/model` picker.
     pub model_registry: claurst_api::ModelRegistry,
+    /// Cached discovered model lists per provider so /model opens instantly without re-fetching.
+    pub cached_provider_models:
+        std::collections::HashMap<String, Vec<crate::model_picker::ModelEntry>>,
     /// When `true`, the main event loop should spawn an async task to fetch
     /// the model list from the current provider's `list_models()` API.
     pub model_picker_fetch_pending: bool,
@@ -1655,6 +1658,7 @@ impl App {
             reg.apply_model_overrides(&config.model_overrides);
             reg
         };
+        let effort_level = config.effort_level.unwrap_or(EffortLevel::Medium);
         Self {
             config,
             cost_tracker,
@@ -1682,7 +1686,7 @@ impl App {
             cost_usd: 0.0,
             model_name,
             has_credentials: true, // overridden by caller when no key is configured
-            effort_level: EffortLevel::Medium,
+            effort_level,
             fast_mode: false,
             agent_mode: None,
             agent_mode_changed: false,
@@ -1778,6 +1782,7 @@ impl App {
             device_auth_pending: None,
             provider_registry: None,
             model_registry,
+            cached_provider_models: std::collections::HashMap::new(),
             model_picker_fetch_pending: false,
             model_picker_provider_id: None,
             session_list_pending: false,
@@ -2103,18 +2108,83 @@ impl App {
             self.model_registry.load_cache(&cache_path);
         }
 
-        let models = crate::model_picker::models_for_provider_from_registry(
-            provider_id,
-            &self.model_registry,
-        );
-        self.model_picker.set_models(models);
+        // Build list of configured providers only
+        let mut providers = vec!["all".to_string()];
+        if let Ok(settings) = Settings::load_sync() {
+            for k in settings.providers.keys() {
+                if !providers.iter().any(|p| p.eq_ignore_ascii_case(k)) {
+                    providers.push(k.clone());
+                }
+            }
+        }
+        if !provider_id.is_empty()
+            && !providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(provider_id))
+        {
+            providers.push(provider_id.to_string());
+        }
+
+        // If no custom providers are configured, fallback to active or anthropic
+        if providers.len() == 1 {
+            providers.push("anthropic".to_string());
+        }
+
+        self.model_picker.set_providers(providers.clone());
+        self.model_picker.set_selected_provider(provider_id);
+
+        let mut all_models: Vec<crate::model_picker::ModelEntry> = Vec::new();
+
+        // Populate models for ALL configured providers from cache/registry
+        for p in &providers {
+            if p == "all" {
+                continue;
+            }
+            let list = if let Some(cached) = self.cached_provider_models.get(p) {
+                if !cached.is_empty() && !(cached.len() == 1 && cached[0].id == "default") {
+                    cached.clone()
+                } else {
+                    let from_reg = crate::model_picker::models_for_provider_from_registry(
+                        p,
+                        &self.model_registry,
+                    );
+                    if !from_reg.is_empty() && !(from_reg.len() == 1 && from_reg[0].id == "default")
+                    {
+                        self.cached_provider_models
+                            .insert(p.clone(), from_reg.clone());
+                        from_reg
+                    } else {
+                        cached.clone()
+                    }
+                }
+            } else {
+                let models =
+                    crate::model_picker::models_for_provider_from_registry(p, &self.model_registry);
+                self.cached_provider_models
+                    .insert(p.clone(), models.clone());
+                models
+            };
+
+            for m in list {
+                if !all_models
+                    .iter()
+                    .any(|existing| existing.id == m.id && existing.provider == m.provider)
+                {
+                    all_models.push(m);
+                }
+            }
+        }
+
+        self.model_picker.set_models(all_models);
         self.model_picker_provider_id = Some(provider_id.to_string());
-        // Catalog-backed providers (Anthropic/OpenAI/Google) are a read-only
-        // projection of the models.dev catalog — there is no live endpoint to
-        // discover from, so skip the background fetch entirely and treat the
-        // projection as final. Live-endpoint / curated-list providers still
-        // fetch their real model list to overlay onto the projection.
-        if crate::model_picker::provider_uses_catalog_projection(provider_id) {
+
+        let has_cached = self
+            .cached_provider_models
+            .get(provider_id)
+            .map(|v| !v.is_empty() && !(v.len() == 1 && v[0].id == "default"))
+            .unwrap_or(false);
+
+        if has_cached || crate::model_picker::provider_uses_catalog_projection(provider_id) {
             self.model_picker.loading_models = false;
             self.model_picker_fetch_pending = false;
         } else {
@@ -2159,22 +2229,28 @@ impl App {
         self.open_model_picker_for_provider(&provider_id, Some(picker_title));
     }
 
-    fn persist_custom_provider_base_url(&self, base_url: &str) {
+    fn persist_custom_provider_config(&self, provider_id: &str, base_url: &str, api_key: &str) {
         let mut settings = Settings::load_sync().unwrap_or_default();
         let entry = settings
             .providers
-            .entry("custom-openai".to_string())
+            .entry(provider_id.to_string())
             .or_default();
+        entry.provider_type = Some("openai-compat".to_string());
         entry.api_base = Some(base_url.to_string());
+        if !api_key.is_empty() {
+            entry.api_key = Some(api_key.to_string());
+        }
         entry.enabled = true;
         let _ = settings.save_sync();
     }
 
-    fn persist_provider_and_model(&self) {
+    pub fn persist_provider_and_model(&self) {
         let mut settings = Settings::load_sync().unwrap_or_default();
-        settings.provider = self.config.provider.clone();
+        settings.provider = None;
+        settings.model = None;
         settings.config.provider = self.config.provider.clone();
         settings.config.model = self.config.model.clone();
+        settings.config.effort_level = Some(self.effort_level);
         let _ = settings.save_sync();
     }
 
@@ -2808,7 +2884,7 @@ impl App {
         }
     }
 
-    fn project_root(&self) -> std::path::PathBuf {
+    pub fn project_root(&self) -> std::path::PathBuf {
         self.config
             .project_dir
             .clone()
@@ -3755,6 +3831,8 @@ impl App {
                     // `ultracode` keyword: it sets the effort to the top level.
                     let chosen = self.effort_picker.current();
                     self.effort_level = chosen;
+                    self.config.effort_level = Some(chosen);
+                    self.persist_provider_and_model();
                     self.effort_picker.close();
                     self.status_message = Some(format!(
                         "Effort set to {} {}.",
@@ -3969,7 +4047,7 @@ impl App {
             return false;
         }
 
-        // Custom provider dialog (URL + API key for OpenAI-compatible providers)
+        // Custom provider dialog (Name + URL + API key for OpenAI-compatible providers)
         if self.custom_provider_dialog.visible {
             match key.code {
                 KeyCode::Esc => {
@@ -3983,21 +4061,47 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if self.custom_provider_dialog.can_submit() {
-                        let provider_id = self.custom_provider_dialog.provider_id.clone();
-                        let provider_name = self.custom_provider_dialog.provider_name.clone();
-                        let (base_url, api_key) = self.custom_provider_dialog.take_values();
-                        self.persist_custom_provider_base_url(&base_url);
-                        self.auth_store.set(
-                            &provider_id,
-                            claurst_core::StoredCredential::ApiKey { key: api_key },
-                        );
-                        self.activate_provider(provider_id, provider_name, "Connected to");
+                        let (provider_id, base_url, api_key) =
+                            self.custom_provider_dialog.take_values();
+                        let display_name = provider_id.clone();
+                        self.persist_custom_provider_config(&provider_id, &base_url, &api_key);
+                        if !api_key.is_empty() {
+                            self.auth_store.set(
+                                &provider_id,
+                                claurst_core::StoredCredential::ApiKey {
+                                    key: api_key.clone(),
+                                },
+                            );
+                        }
+                        self.activate_provider(provider_id, display_name, "Connected to");
                     } else {
                         self.custom_provider_dialog.move_next_field();
                     }
                 }
                 KeyCode::Backspace => {
                     self.custom_provider_dialog.backspace();
+                }
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if let Some(text) = crate::image_paste::read_clipboard_text() {
+                        if text.is_empty() {
+                            self.push_notification(
+                                NotificationKind::Warning,
+                                "Clipboard is empty".to_string(),
+                                Some(2),
+                            );
+                        } else {
+                            self.custom_provider_dialog.insert_str(&text);
+                        }
+                    } else {
+                        self.push_notification(
+                            NotificationKind::Warning,
+                            "Could not read clipboard".to_string(),
+                            Some(2),
+                        );
+                    }
                 }
                 KeyCode::Char(c) => {
                     let c = self.shift_normalize(c, key.modifiers);
@@ -4266,8 +4370,22 @@ impl App {
                 KeyCode::End => self.model_picker.select_last(),
                 KeyCode::Up => self.model_picker.select_prev(),
                 KeyCode::Down => self.model_picker.select_next(),
-                KeyCode::Left => self.model_picker.effort_prev(),
-                KeyCode::Right => self.model_picker.effort_next(),
+                KeyCode::Tab => self.model_picker.select_next_provider(),
+                KeyCode::BackTab => self.model_picker.select_prev_provider(),
+                KeyCode::Left => {
+                    if self.model_picker.filter.is_empty() {
+                        self.model_picker.select_prev_provider();
+                    } else {
+                        self.model_picker.effort_prev();
+                    }
+                }
+                KeyCode::Right => {
+                    if self.model_picker.filter.is_empty() {
+                        self.model_picker.select_next_provider();
+                    } else {
+                        self.model_picker.effort_next();
+                    }
+                }
                 KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.model_picker.select_prev()
                 }
@@ -4285,19 +4403,26 @@ impl App {
                         }
                         if let Some(e) = effort {
                             self.effort_level = e;
+                            self.config.effort_level = Some(e);
                         }
-                        // Store explicit selections in the canonical
-                        // "provider/model" form for non-Anthropic providers.
-                        // The "free" composite's picker entries already carry
-                        // a routing prefix (`free/…`, `zen/…`, `openrouter/…`)
-                        // so re-prefixing would produce nonsense like
-                        // `free/free/auto`.
-                        let provider = self.config.provider.as_deref().unwrap_or("anthropic");
-                        let full_model = if provider == "anthropic" || provider == "free" {
-                            model_id.clone()
-                        } else {
-                            format!("{}/{}", provider, model_id)
-                        };
+                        let selected_provider = self
+                            .model_picker
+                            .selected_model_provider(&model_id)
+                            .or_else(|| self.config.provider.clone())
+                            .unwrap_or_else(|| "anthropic".to_string());
+
+                        let full_model =
+                            if selected_provider == "anthropic" || selected_provider == "free" {
+                                model_id.clone()
+                            } else {
+                                let prefix = format!("{}/", selected_provider);
+                                if model_id.starts_with(&prefix) {
+                                    model_id.clone()
+                                } else {
+                                    format!("{}/{}", selected_provider, model_id)
+                                }
+                            };
+                        self.config.provider = Some(selected_provider);
                         self.set_model(full_model.clone());
                         self.persist_provider_and_model();
                         let effort_hint = effort
@@ -4307,7 +4432,18 @@ impl App {
                     }
                 }
                 KeyCode::Backspace => self.model_picker.pop_filter_char(),
-                KeyCode::Char(c) => self.model_picker.push_filter_char(c),
+                KeyCode::Char(c) => {
+                    if self.model_picker.filter.is_empty() && c.is_ascii_digit() && c != '0' {
+                        let digit = (c as u8 - b'1') as usize;
+                        if digit < self.model_picker.providers.len() {
+                            self.model_picker.select_provider_by_index(digit);
+                        } else {
+                            self.model_picker.push_filter_char(c);
+                        }
+                    } else {
+                        self.model_picker.push_filter_char(c);
+                    }
+                }
                 _ => {}
             }
             return false;
@@ -4367,6 +4503,17 @@ impl App {
                     KeyCode::Up => self.session_browser.select_prev(),
                     KeyCode::Down => self.session_browser.select_next(),
                     KeyCode::Char('r') => self.session_browser.start_rename(),
+                    KeyCode::Enter => {
+                        if let Some(session) = self.session_browser.selected_session() {
+                            let session_id = session.id.clone();
+                            self.session_browser.close();
+                            self.prompt_input.text = format!("/resume {}", session_id);
+                            self.prompt_input.cursor = self.prompt_input.text.len();
+                            self.refresh_prompt_input();
+                            self.pending_auto_submit = true;
+                            return true;
+                        }
+                    }
                     _ => {}
                 },
                 SessionBrowserMode::Rename => match key.code {
@@ -7237,11 +7384,11 @@ impl App {
             if let Some(ref mut rx) = self.session_list_rx {
                 match rx.try_recv() {
                     Ok(entries) => {
-                        self.session_browser.sessions = entries;
-                        self.session_browser.selected_idx = 0;
+                        self.session_browser.set_sessions(entries);
                         self.session_list_rx = None;
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.session_browser.loading = false;
                         self.session_list_rx = None;
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
@@ -7268,9 +7415,16 @@ impl App {
                             } else {
                                 format!("{}d ago", age.num_days())
                             };
+                            let first_prompt = s
+                                .messages
+                                .iter()
+                                .find(|m| m.role == claurst_core::types::Role::User)
+                                .and_then(|m| m.get_text())
+                                .map(|t| t.to_string());
+                            let title = recent_session_label(s.title, first_prompt);
                             crate::session_browser::SessionEntry {
                                 id: s.id,
-                                title: s.title.unwrap_or_else(|| "(untitled)".to_string()),
+                                title,
                                 last_updated,
                                 message_count: s.messages.len(),
                                 cost_usd: s.total_cost,
